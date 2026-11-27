@@ -101,6 +101,113 @@ def _refine_changes(beats, selected, head, audio_path):
     return selected, adjustments
 
 
+def _restore_opening_phase(data: dict, activations: dict, fps: float, audio_path: Path | None) -> dict:
+    """Recover a bass opening whose subdivision was mistaken for the beat."""
+    intro = (data.get("audioTimingRepair") or {}).get("intro") or {}
+    if audio_path is None or intro.get("method") != "local_bass_pulse":
+        return data
+    from soundfile import SoundFile
+    from .audio_timing import _attacks, sparse_bass_onset
+
+    beats = np.asarray(data["beats"])
+    heads = np.asarray(data["downbeats"])
+    first, period, meter = intro["start"], intro["period"], intro["meter"]
+    onset = sparse_bass_onset(audio_path, first, period)
+    if onset is None:
+        return data
+    # Eighth-note agreement alone cannot tell which subdivision is the beat.
+    # Require the first two attacks to support the opposite phase both in the
+    # recording and in the classifier, including a plausible opening bar head.
+    start = first + (round((onset - first) / period - .5) + .5) * period
+    if start < 0 or abs(start - onset) > .16 * period or start + period >= first:
+        return data
+    pair = start + np.arange(2) * period
+    new_pulse, new_head = _pulse_evidence(pair, activations, fps)
+    old_pulse, _ = _pulse_evidence(start + (np.arange(3) - .5) * period, activations, fps)
+    if (new_head[0] < .2 or np.min(new_pulse) < .14
+            or np.any(new_pulse < 1.5 * np.maximum(old_pulse[:-1], old_pulse[1:]) + .04)):
+        return data
+
+    with SoundFile(audio_path) as audio:
+        attacks = _attacks(audio, start - period / 3, start + 1.4 * period, .15, period)
+        if not attacks or np.any(np.min(abs(np.asarray(attacks)[:, 0, None] - pair), axis=0) > .12 * period):
+            return data
+
+        # Refit the leading period from the measured run, while keeping the
+        # newly established phase at the first note. The initial completion
+        # picked a period from a few sparse eighth-note attacks; rounding one
+        # interval there can accumulate over the much longer bridge.
+        first_index = np.searchsorted(beats, first)
+        leading = beats[first_index:first_index + 9]
+        if len(leading) != 9 or leading[0] != first:
+            return data
+        period = float(np.polyfit(np.arange(9), leading, 1)[0])
+
+        # End at the first repeatedly supported bar phase. Fit a whole number
+        # of bars between the two anchors, without carrying the intro period
+        # through an accelerando or using a loud fill as a new phase anchor.
+        pulse, head = _pulse_evidence(beats, activations, fps)
+        measured = np.searchsorted(beats, heads)
+        if np.any(measured >= len(beats)) or not np.array_equal(beats[measured], heads):
+            return data
+        for i, (left, middle, right) in enumerate(zip(measured, measured[1:], measured[2:])):
+            boundary = beats[left]
+            if (boundary - start) / period > 64:
+                break
+            if i and left - measured[i - 1] != meter:
+                break  # Never bridge across an already detected meter change.
+            if left + meter != middle or middle + meter != right or beats[left] <= first:
+                continue
+            if np.min(pulse[[left, middle, right]]) < .27 or np.min(head[[left, middle, right]]) < .34:
+                continue
+            following = beats[left:right + 1] - boundary
+            beat_numbers = np.arange(len(following))
+            # The boundary is already measured. Fit the slope through it
+            # across both bars so rounded gaps don't move the bridge phase.
+            tail_period = float((following @ beat_numbers) / (beat_numbers @ beat_numbers))
+            if abs(tail_period / period - 1) > .15 or np.max(abs(np.diff(following) / tail_period - 1)) > .12:
+                continue
+            elapsed = boundary - start
+            low, high = sorted((period, tail_period))
+            counts = [count for count in range(4 * meter, 65, meter)
+                      if count * low <= elapsed <= count * high]
+            if len(counts) != 1:
+                continue
+            count = counts[0]
+            indexes = np.arange(count + 1)
+            early = start + indexes * period
+            late = boundary - (count - indexes) * tail_period
+            joined = np.minimum(early, late) if period > tail_period else np.maximum(early, late)
+            on_early = abs(joined - early) < .001
+            if np.count_nonzero(on_early) < 2 * meter or np.count_nonzero(~on_early) < meter:
+                continue
+            # Strongly conflicting subdivisions would indicate an independent
+            # tempo or meter inside the proposed bridge. Keep that timing.
+            attacks = _attacks(audio, start - period / 6, boundary, .16, period)
+            if not attacks:
+                continue
+            times, weights = np.asarray(attacks).T
+
+            def subdivision_error(pulse_times):
+                grid = np.sort(np.r_[pulse_times, (pulse_times[:-1] + pulse_times[1:]) / 2])
+                return np.average(np.min(abs(times[:, None] - grid), axis=1), weights=weights)
+            previous = beats[(beats >= start - period) & (beats <= boundary)]
+            error = subdivision_error(joined)
+            if error > .125 * period or error > subdivision_error(previous) + .04 * period:
+                continue
+            prefix = np.round(joined[:-1], 3).tolist()
+            new_heads = prefix[::meter] + heads[heads >= boundary].tolist()
+            adjusted = {**data, "beats": prefix + beats[left:].tolist(), "downbeats": new_heads,
+                        "total_bars": len(new_heads),
+                        "variableOpeningPhase": {"start": prefix[0], "end": float(boundary), "meter": meter,
+                                                 "intervals": count, "leadingPeriod": period, "followingPeriod": tail_period}}
+            for key in ("sections", "automaticSections"):
+                if key in data:
+                    adjusted[key] = bars_from_sections(data[key], new_heads)
+            return adjusted
+    return data
+
+
 def resolve_variable_meter(data: dict, activations: dict | None, fps: float = 100,
                            audio_path: Path | None = None) -> dict:
     beats = np.asarray(data.get("beats") or [], dtype=float)
@@ -154,7 +261,7 @@ def resolve_variable_meter(data: dict, activations: dict | None, fps: float = 10
     # Uninformative/silent passages retain the detected boundaries. Record the
     # evidence only when it overcomes the switch prior and improves the old path.
     if gain <= log(4) or np.array_equal(selected, source):
-        return data
+        return _restore_opening_phase(data, activations, fps, audio_path)
     selected, boundaries = _refine_changes(beats, selected, head, audio_path)
     new_heads = beats[selected].tolist()
     adjusted = {**data, "downbeats": new_heads, "total_bars": len(new_heads),
@@ -165,4 +272,4 @@ def resolve_variable_meter(data: dict, activations: dict | None, fps: float = 10
     for key in ("sections", "automaticSections"):
         if key in data:
             adjusted[key] = bars_from_sections(data[key], new_heads)
-    return adjusted
+    return _restore_opening_phase(adjusted, activations, fps, audio_path)

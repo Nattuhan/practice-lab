@@ -5,7 +5,7 @@ from pathlib import Path
 
 from practice_lab.variable_meter import resolve_variable_meter
 from practice_lab.timing import normalize_tempo_grid
-from practice_lab.variable_meter import _refine_changes
+from practice_lab.variable_meter import _refine_changes, _restore_opening_phase
 
 
 def evidence(beats, indexes):
@@ -45,6 +45,49 @@ def test_silence_and_no_activations_keep_original_boundaries():
     assert resolve_variable_meter(data, None) == data
     silence = {'beat': np.zeros(5200), 'downbeat': np.zeros(5200)}
     assert resolve_variable_meter(data, silence) == data
+
+
+@pytest.mark.parametrize('period,offset,meter', [(.43, .67, 3), (.57, 2.17, 4)])
+def test_sparse_opening_recovers_the_other_phase_and_joins_measured_bars(tmp_path, period, offset, meter):
+    import soundfile as sf
+
+    intro_count = 8 * meter
+    following = .9 * period
+    indexes = np.arange(intro_count + 1)
+    boundary = offset + 5 * meter * period + 3 * meter * following
+    expected = np.minimum(offset + indexes * period, boundary - (intro_count - indexes) * following)
+    body = boundary + np.arange(13 * meter) * following
+    # The detector can follow the subdivisions while the low notes at the
+    # start and multiple later bar heads establish the actual phase.
+    offbeats = (expected[:-1] + expected[1:]) / 2
+    audio_path = tmp_path / 'sparse-intro.wav'
+    sample_rate = 16000
+    samples = np.zeros(round((body[-1] + 1) * sample_rate))
+    for at in np.r_[expected[:-1], body]:
+        first_sample = round(at * sample_rate)
+        t = np.arange(round(.55 * following * sample_rate)) / sample_rate
+        samples[first_sample:first_sample + len(t)] += .35 * np.sin(2 * np.pi * 82 * t)
+    sf.write(audio_path, samples, sample_rate)
+    beats = np.r_[offbeats, body]
+    data = {'beats': beats.tolist(), 'downbeats': beats[::meter].tolist(),
+            'audioTimingRepair': {'intro': {'method': 'local_bass_pulse', 'start': offbeats[5],
+                                           'period': period, 'meter': meter}}}
+    activations = evidence(np.r_[expected[:2], body], np.r_[0, np.arange(2, len(body) + 2, meter)])
+    result = _restore_opening_phase(data, activations, 100, audio_path)
+    assert result['beats'][:intro_count] == pytest.approx(expected[:-1], abs=.001)
+    assert result['beats'][intro_count:] == body.tolist()
+    assert result['downbeats'][:8] == pytest.approx(expected[:-1:meter], abs=.001)
+    assert result['variableOpeningPhase']['intervals'] == intro_count
+
+    # An already aligned opening, a genuine uneven meter, or one isolated
+    # credible attack cannot authorize changing phase.
+    aligned = {**data, 'audioTimingRepair': {'intro': {**data['audioTimingRepair']['intro'],
+                                                      'start': expected[5]}}}
+    assert _restore_opening_phase(aligned, activations, 100, audio_path) is aligned
+    shorter_bar = {**data, 'downbeats': [beats[0], beats[meter - 1], *data['downbeats'][2:]]}
+    assert _restore_opening_phase(shorter_bar, activations, 100, audio_path) is shorter_bar
+    activations['beat'][round(expected[1] * 100)] = .01
+    assert _restore_opening_phase(data, activations, 100, audio_path) is data
 
 
 @pytest.mark.parametrize('scale,offset', [(1, 0), (1.5, 17.3)])
