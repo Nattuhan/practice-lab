@@ -1,10 +1,13 @@
+import json
+
 import numpy as np
 import pytest
 import soundfile as sf
 from scipy.signal import butter, sosfilt
 
 from practice_lab.metrical_tempo import (
-    _extend_local_pulse, _restore_local_phase, resolve_local_half_time, resolve_tempo_octave,
+    _extend_local_pulse, _restore_harmonic_bridge, _restore_local_phase,
+    resolve_local_half_time, resolve_tempo_octave,
 )
 
 
@@ -134,6 +137,43 @@ def test_local_pulse_extends_through_equal_accents_and_stops_at_slow_backbeat(tm
     bars = np.arange(0, len(beats), 4)
     with sf.SoundFile(path) as source:
         assert _extend_local_pulse(source, beats, bars, 32, 48) == (16, 48)
+
+
+@pytest.mark.parametrize('period', [.31, .43])
+@pytest.mark.parametrize('faster_pitched_pulse', [False, True])
+def test_harmonic_bridge_requires_pitched_recurrence_at_the_faster_pulse(tmp_path, period, faster_pitched_pulse):
+    path = tmp_path / 'pitched-bridge.wav'
+    offset, rate, fps = .24, 8000, 100
+    right = round(offset + 24 * period, 3)
+    old = np.round(np.linspace(offset, right, 17), 3).tolist()
+    new = np.round(right + np.arange(9) * period, 3).tolist()
+    beats = old[:-1] + new
+    data = {"beats": beats, "downbeats": beats[::4], "total_bars": len(beats[::4]),
+            "localTempoOctaveResolution": [{"start": right, "end": new[-1]}]}
+    probability = np.zeros(round((new[-1] + 1) * fps))
+    probability[np.rint(np.asarray([offset, right]) * fps).astype(int)] = .8
+    activations = {"beat": probability, "downbeat": probability}
+    samples = np.zeros(round((new[-1] + 1) * rate), dtype=np.float32)
+    time = np.arange(round(.22 * rate)) / rate
+    pluck = (np.sin(2 * np.pi * 197 * time) + .5 * np.sin(2 * np.pi * 591 * time)) * np.exp(-time * 15)
+    vocal = .4 * np.sin(2 * np.pi * 467 * time) * np.exp(-((time - .09) / .045)**2)
+    step = period if faster_pitched_pulse else 1.5 * period
+    for index, beat in enumerate(np.arange(offset, right, step)):
+        start = round(beat * rate)
+        samples[start:start + len(pluck)] += pluck
+        if index % 2:
+            samples[start:start + len(vocal)] += vocal
+    sf.write(path, samples, rate, subtype='FLOAT')
+
+    result = _restore_harmonic_bridge(data, path, activations, fps)
+
+    if faster_pitched_pulse:
+        json.dumps(result)
+        assert result['harmonicBeatBridge'] == {"start": offset, "end": right, "intervals": 24}
+        np.testing.assert_allclose(result['beats'][:25], offset + np.arange(25) * period, atol=.001)
+        assert result['beats'][24:] == new
+    else:
+        assert result is data
 
 
 def add_pitched_pulses(path, period, offset, count, *, bass_on_every_pulse=True):

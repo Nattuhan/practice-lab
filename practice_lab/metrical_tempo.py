@@ -9,8 +9,9 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 from scipy.ndimage import median_filter
-from scipy.signal import resample_poly, stft
+from scipy.signal import correlate, resample_poly, stft
 
+from .constant_meter import _pulse_evidence
 from .timing import bars_from_sections
 
 
@@ -345,10 +346,113 @@ def resolve_local_half_time(data: dict, audio_path: Path, activations: dict | No
                                                for left, right in spans]}
     if phase_anchors:
         adjusted["localTempoPhaseAnchors"] = phase_anchors
+    if activations is not None:
+        adjusted = _restore_harmonic_bridge(adjusted, audio_path, activations, fps)
+        new_heads = adjusted["downbeats"]
     for key in ("sections", "automaticSections"):
         if key in data:
             adjusted[key] = bars_from_sections(data[key], new_heads)
     return adjusted
+
+
+def _restore_harmonic_bridge(data: dict, audio_path: Path, activations: dict, fps: float) -> dict:
+    """Recover a weakly tracked passage from pitched attacks between firm bar lines."""
+    spans = data.get("localTempoOctaveResolution") or []
+    if not spans or data.get("harmonicBeatBridge"):
+        return data
+    beats, heads = np.asarray(data["beats"]), np.asarray(data["downbeats"])
+    pulse, head = _pulse_evidence(heads, activations, fps)
+    strong = (pulse >= .25) & (head >= .5)
+    positions = np.searchsorted(beats, heads)
+    with sf.SoundFile(audio_path) as audio:
+        for span in spans:
+            right = int(np.searchsorted(heads, span["start"]))
+            if right + 2 >= len(heads) or not strong[right]:
+                continue
+            preceding = np.flatnonzero(strong[max(0, right - 8):right])
+            if not len(preceding):
+                continue
+            left = int(preceding[-1]) + max(0, right - 8)
+            meter = int(positions[right + 1] - positions[right])
+            if right - left < 3 or meter < 2 or positions[right + 2] - positions[right + 1] != meter:
+                continue
+            first, last = positions[[left, right]]
+            after = beats[last:positions[right + 2] + 1]
+            reference = float(np.median(np.diff(after)))
+            detected_period = float(np.median(np.diff(beats[first:last + 1])))
+            delta = heads[right] - heads[left]
+            counts = [bars * meter for bars in range(3, 9)
+                      if abs(delta / (bars * meter) / reference - 1) <= .1]
+            if len(counts) != 1 or detected_period < 1.25 * reference:
+                continue
+            count = counts[0]
+            period = delta / count
+            if not _has_harmonic_pulse(audio, heads[left], heads[right], period, detected_period):
+                continue
+            # The pitched parts establish a period. Two independently
+            # detected bar lines establish its phase and close the bridge.
+            grid = np.round(np.linspace(heads[left], heads[right], count, endpoint=False), 3)
+            new_heads = np.r_[heads[:left], grid[::meter], heads[right:]].tolist()
+            return {**data, "beats": np.r_[beats[:first], grid, beats[last:]].tolist(),
+                    "downbeats": new_heads, "total_bars": len(new_heads),
+                    "harmonicBeatBridge": {"start": float(heads[left]), "end": float(heads[right]),
+                                           "intervals": count}}
+    return data
+
+
+def _has_harmonic_pulse(audio: sf.SoundFile, start: float, end: float,
+                        period: float, detected_period: float) -> bool:
+    rate = audio.samplerate
+    first = round(start * rate)
+    audio.seek(first)
+    samples = audio.read(round(end * rate) - first, dtype="float32", always_2d=True)
+    factor = max(1, round(rate / 11025))
+    samples = resample_poly(samples.T, 1, factor, axis=1)
+    rate = rate / factor
+    size = 2 ** round(np.log2(rate * .046))
+    hop = max(1, round(rate * .005))
+    if samples.shape[-1] < size:
+        return False
+    frequencies, times, spectrum = stft(samples, fs=rate, nperseg=size, noverlap=size - hop)
+    magnitude = np.mean(abs(spectrum), axis=0)
+    harmonic = median_filter(magnitude, size=(1, 21))
+    percussive = median_filter(magnitude, size=(19, 1))
+    magnitude *= harmonic ** 2 / (harmonic ** 2 + percussive ** 2 + 1e-12)
+    # Voices and pitched accompaniment can contribute in different bands.
+    # Score recurrence independently so a loud drum attack cannot dominate.
+    flux = np.maximum(np.diff(magnitude, axis=1, prepend=magnitude[:, :1]), 0)
+    onsets = [flux[(frequencies >= low) & (frequencies < high)].sum(axis=0)
+              for low, high in ((85, 330), (330, 1200), (1200, 3000))]
+    # Require the faster pulse on both sides of the passage. The middle can
+    # be sparse, for example where the voice pauses between phrases.
+    for indexes in np.array_split(np.flatnonzero(times >= period), 3)[::2]:
+        if not len(indexes):
+            return False
+        supported = False
+        for band_onsets in onsets:
+            onset = band_onsets[indexes]
+            scale = np.percentile(onset, 92)
+            if scale <= 1e-7:
+                continue
+            onset = np.minimum(onset / scale, 2)
+            onset -= onset.mean()
+            power = float(onset @ onset)
+            if power <= 1e-7:
+                continue
+            correlation = correlate(onset, onset)[len(onset) - 1:] / power
+
+            def recurrence(pulse_period):
+                lo = max(1, round(.94 * pulse_period * rate / hop))
+                hi = min(len(correlation), round(1.06 * pulse_period * rate / hop) + 1)
+                return float(correlation[lo:hi].max()) if lo < hi else 0.0
+
+            faster, old = recurrence(period), recurrence(detected_period)
+            if faster >= .18 and faster >= old + .08:
+                supported = True
+                break
+        if not supported:
+            return False
+    return True
 
 
 def _extend_local_pulse(audio: sf.SoundFile, beats: np.ndarray, bars: np.ndarray,
