@@ -14,6 +14,15 @@ from scipy.signal import resample_poly, stft
 from .timing import bars_from_sections
 
 
+def _sample_accents(audio: sf.SoundFile, pulse: np.ndarray, period: float) -> np.ndarray:
+    times, features = _accent_features(audio, pulse[0] - period, pulse[-1] + period)
+    accents = []
+    for beat in pulse:
+        nearby = (times >= beat - .035 * period) & (times <= beat + .05 * period)
+        accents.append(features[:, nearby].max(axis=1) if nearby.any() else np.zeros(3))
+    return np.asarray(accents)
+
+
 def _accent_features(audio: sf.SoundFile, start: float, end: float) -> tuple[np.ndarray, np.ndarray]:
     rate = audio.samplerate
     first = max(0, int(start * rate))
@@ -141,14 +150,7 @@ def resolve_tempo_octave(data: dict, audio_path: Path) -> dict:
                 continue
             eligible += 1
             fast = np.sort(np.r_[window[:-1], (window[:-1] + window[1:]) / 2])
-            times, features = _accent_features(audio, window[0] - period, window[-1] + period)
-            if not len(times):
-                continue
-            accents = []
-            for beat in fast:
-                nearby = (times >= beat - .035 * period) & (times <= beat + .05 * period)
-                accents.append(features[:, nearby].max(axis=1) if nearby.any() else np.zeros(3))
-            accents = np.asarray(accents)
+            accents = _sample_accents(audio, fast, period)
             # Require a pitched bass pulse as well as the harmonic evidence
             # checked below; dense hats or guitar eighths alone are ambiguous.
             low_onbeat = float(np.median(accents[::2, 0]))
@@ -238,4 +240,89 @@ def resolve_tempo_octave(data: dict, audio_path: Path) -> dict:
         "originalVotes": len(votes) - len(faster), "kickParity": kick_parity,
         "preservedBarAnchors": [new_beats[index] for index in sorted(anchors) if index != first_bar],
     }
+    return adjusted
+
+
+def resolve_local_half_time(data: dict, audio_path: Path) -> dict:
+    """Restore a missed octave only where the faster backbeat repeats locally."""
+    if data.get("tempoOctaveResolution") or data.get("localTempoOctaveResolution"):
+        return data
+    beats = np.asarray(data.get("beats") or [], dtype=float)
+    heads = np.asarray(data.get("downbeats") or [], dtype=float)
+    bars = np.searchsorted(beats, heads)
+    if len(bars) < 13 or np.any(bars >= len(beats)) or not np.array_equal(beats[bars], heads):
+        return data
+
+    votes = []
+    with sf.SoundFile(audio_path) as audio:
+        for left, middle, right in zip(bars[::2], bars[1::2], bars[2::2]):
+            meter = middle - left
+            if meter < 2 or right - middle != meter:
+                votes.append((left, right, 0, None))
+                continue
+            gaps = np.diff(beats[left:right + 1])
+            period = float(np.median(gaps))
+            if period <= 0 or np.max(abs(gaps / period - 1)) > .12:
+                votes.append((left, right, period, None))
+                continue
+            measured = beats[left:right + 1]
+            midpoints = (measured[:-1] + measured[1:]) / 2
+            pulse = np.sort(np.r_[measured[:-1], midpoints])
+            accents = _sample_accents(audio, pulse, period)
+            scale = np.percentile(accents, 90, axis=0)
+            if np.min(scale) < 1e-7:
+                votes.append((left, right, period, None))
+                continue
+            accents = np.minimum(accents / scale, 2)
+            original, _ = _alternation(accents[::2])
+            double, parity = _alternation(accents)
+            # An established slower backbeat ends the run. One neutral window
+            # may bridge agreeing passages, for example across a short fill.
+            if original > .15 and original - double > .1:
+                parity = None
+            elif double <= .25 or double - original <= .1:
+                parity = -1
+            votes.append((left, right, period, parity))
+
+    spans = []
+    for index, (left, right, period, parity) in enumerate(votes):
+        if parity not in (0, 1):
+            continue
+        if spans and left < spans[-1][1]:
+            continue
+        support = 1
+        for next_left, next_right, next_period, next_parity in votes[index + 1:]:
+            if next_parity not in (parity, -1) or abs(next_period / period - 1) > .1:
+                break
+            if next_left - right > next_right - next_left:
+                break
+            if next_parity == parity:
+                right = next_right
+                support += 1
+        # Demand the same bass/snare phase across at least twelve bars of
+        # observations before treating the tracked speed as a local alias.
+        if support >= 6:
+            spans.append((left, right))
+    if not spans:
+        return data
+
+    added_beats = []
+    added_heads = []
+    for left, right in spans:
+        added_beats.extend(np.round((beats[left:right] + beats[left + 1:right + 1]) / 2, 3))
+        # Keep confirmed boundaries. Each affected bar spans twice as many
+        # pulses, so split it into two bars of the original meter.
+        first, last = np.searchsorted(bars, [left, right])
+        for start, end in zip(bars[first:last], bars[first + 1:last + 1]):
+            middle = (start + end) / 2
+            before, after = int(np.floor(middle)), int(np.ceil(middle))
+            added_heads.append(round(float((beats[before] + beats[after]) / 2), 3))
+    new_heads = sorted([*heads.tolist(), *added_heads])
+    adjusted = {**data, "beats": sorted([*beats.tolist(), *map(float, added_beats)]),
+                "downbeats": new_heads, "total_bars": len(new_heads),
+                "localTempoOctaveResolution": [{"start": float(beats[left]), "end": float(beats[right])}
+                                               for left, right in spans]}
+    for key in ("sections", "automaticSections"):
+        if key in data:
+            adjusted[key] = bars_from_sections(data[key], new_heads)
     return adjusted

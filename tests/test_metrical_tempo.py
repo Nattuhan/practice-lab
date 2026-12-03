@@ -3,7 +3,7 @@ import pytest
 import soundfile as sf
 from scipy.signal import butter, sosfilt
 
-from practice_lab.metrical_tempo import resolve_tempo_octave
+from practice_lab.metrical_tempo import resolve_local_half_time, resolve_tempo_octave
 
 
 def write_drums(path, period, offset, count=192, *, hats=True, snare_first=False,
@@ -55,6 +55,34 @@ def detected_grid(period, offset, count=96):
     sections = [dict(label='verse', start_time=offset, end_time=beats[-1])]
     return dict(bpm=60 / period, beats=beats, downbeats=beats[::4], total_bars=len(beats[::4]),
                 duration=beats[-1] + period, sections=sections, automaticSections=sections)
+
+
+@pytest.mark.parametrize('period,offset', [(.30, .17), (.42, 1.02)])
+@pytest.mark.parametrize('fast_windows', [0, 2, 3])
+def test_repairs_local_half_time_only_with_sustained_backbeat(tmp_path, period, offset, fast_windows):
+    audio = tmp_path / 'mixed-variable-tempo.wav'
+    slow_windows = {0, *range(1 + fast_windows, 5)}
+    write_drums(audio, period, offset, count=193, slow_windows=slow_windows)
+    original = detected_grid(2 * period, offset, count=81)
+    fast = detected_grid(period, offset + 160 * period, count=33)
+    original['beats'].extend(fast['beats'][1:])
+    original['downbeats'].extend(fast['downbeats'][1:])
+    original['duration'] = fast['duration']
+    original['total_bars'] = len(original['downbeats'])
+
+    result = resolve_local_half_time(original, audio)
+
+    if fast_windows == 3:
+        start, end = original['beats'][16], original['beats'][64]
+        assert result['localTempoOctaveResolution'] == [{'start': start, 'end': end}]
+        selected = [beat for beat in result['beats'] if start <= beat <= end]
+        np.testing.assert_allclose(selected, offset + np.arange(32, 129) * period, atol=.001)
+        assert set(original['beats']) <= set(result['beats'])
+        assert set(original['downbeats']) <= set(result['downbeats'])
+        assert result['total_bars'] == original['total_bars'] + 12
+        assert resolve_local_half_time(result, audio) == result
+    else:
+        assert result is original
 
 
 def add_pitched_pulses(path, period, offset, count, *, bass_on_every_pulse=True):

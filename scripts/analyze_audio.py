@@ -39,7 +39,7 @@ from practice_lab.compute_device import is_acceleration_compatibility_error, sel
 from practice_lab.jpop_sections import refine_jpop_section_labels
 from practice_lab.timing import normalize_tempo_grid
 from practice_lab.audio_timing import refine_timing_from_audio
-from practice_lab.metrical_tempo import resolve_tempo_octave
+from practice_lab.metrical_tempo import resolve_local_half_time, resolve_tempo_octave
 from practice_lab.constant_meter import ConstantBarAlignmentError
 from practice_lab.constant_tempo import ConstantTempoFitError, constant_tempo_conflict, enforce_constant_tempo
 from practice_lab.variable_meter import resolve_variable_meter
@@ -66,6 +66,7 @@ def resolve_analysis_tempo(data: dict, audio_path: Path, activations: dict | Non
     # Reuse inference but recompute from its original timestamps. The
     # constant pass can already have inserted beats or normalized an alias.
     variable = resolve_variable_meter(measured("variable"), activations, fps, audio_path)
+    variable = resolve_local_half_time(variable, audio_path)
     if fallback is not None:
         beats = np.asarray(variable["beats"], dtype=float)
         if len(beats) < 2 or not np.all(np.isfinite(beats)) or np.any(np.diff(beats) <= 0):
