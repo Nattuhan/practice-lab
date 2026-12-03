@@ -243,7 +243,8 @@ def resolve_tempo_octave(data: dict, audio_path: Path) -> dict:
     return adjusted
 
 
-def resolve_local_half_time(data: dict, audio_path: Path) -> dict:
+def resolve_local_half_time(data: dict, audio_path: Path, activations: dict | None = None,
+                            fps: float = 100) -> dict:
     """Restore a missed octave only where the faster backbeat repeats locally."""
     if data.get("tempoOctaveResolution") or data.get("localTempoOctaveResolution"):
         return data
@@ -306,6 +307,18 @@ def resolve_local_half_time(data: dict, audio_path: Path) -> dict:
     if not spans:
         return data
 
+    # Backbeat alternation establishes the octave, but changing the pattern
+    # (for example to four on the floor) does not necessarily change tempo.
+    # Extend through bars supported by attacks on the same subdivided clock.
+    with sf.SoundFile(audio_path) as audio:
+        checked = [_extend_local_pulse(audio, beats, bars, left, right) for left, right in spans]
+    spans = []
+    for left, right in checked:
+        if spans and left <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], right))
+        else:
+            spans.append((left, right))
+
     added_beats = []
     added_heads = []
     for left, right in spans:
@@ -317,12 +330,135 @@ def resolve_local_half_time(data: dict, audio_path: Path) -> dict:
             middle = (start + end) / 2
             before, after = int(np.floor(middle)), int(np.ceil(middle))
             added_heads.append(round(float((beats[before] + beats[after]) / 2), 3))
+    new_beats = sorted([*beats.tolist(), *map(float, added_beats)])
     new_heads = sorted([*heads.tolist(), *added_heads])
-    adjusted = {**data, "beats": sorted([*beats.tolist(), *map(float, added_beats)]),
+    phase_anchors = []
+    if activations is not None:
+        with sf.SoundFile(audio_path) as audio:
+            for left, right in spans:
+                phase_anchors.extend(_restore_local_phase(
+                    audio, new_beats, new_heads, heads[(beats[left] <= heads) & (heads <= beats[right])],
+                    activations, fps))
+    adjusted = {**data, "beats": new_beats,
                 "downbeats": new_heads, "total_bars": len(new_heads),
                 "localTempoOctaveResolution": [{"start": float(beats[left]), "end": float(beats[right])}
                                                for left, right in spans]}
+    if phase_anchors:
+        adjusted["localTempoPhaseAnchors"] = phase_anchors
     for key in ("sections", "automaticSections"):
         if key in data:
             adjusted[key] = bars_from_sections(data[key], new_heads)
     return adjusted
+
+
+def _extend_local_pulse(audio: sf.SoundFile, beats: np.ndarray, bars: np.ndarray,
+                        left: int, right: int) -> tuple[int, int]:
+    reference = float(np.median(np.diff(beats[left:right + 1])))
+    first, last = np.searchsorted(bars, [left, right])
+    boundaries = [left, right]
+    for side, direction, position in ((0, -1, first), (1, 1, last)):
+        sparse = False
+        while 0 <= position + direction < len(bars):
+            neighbor = position + direction
+            start, end = sorted((bars[position], bars[neighbor]))
+            grid = beats[start:end + 1]
+            gaps = np.diff(grid)
+            if len(gaps) < 2:
+                break
+            period = float(np.median(gaps))
+            drift = abs(gaps / reference - 1)
+            # Keep the established speed through a single played fill, but
+            # stop at an independently tracked change of tempo.
+            if abs(period / reference - 1) > .1 or np.count_nonzero(drift > .12) > 1 or max(drift) > .25:
+                break
+            pulse = np.sort(np.r_[grid[:-1], (grid[:-1] + grid[1:]) / 2])
+            accents = _sample_accents(audio, pulse, period)
+            scale = np.percentile(accents, 90, axis=0)
+            normalized = np.minimum(accents / np.maximum(scale, 1e-7), 2)
+            slow, _ = _alternation(normalized[::2])
+            fast, _ = _alternation(normalized)
+            if slow > .15 and slow - fast > .1:
+                break
+            on = np.median(normalized[::2], axis=0)
+            between = np.median(normalized[1::2], axis=0)
+            if np.count_nonzero((between >= .6 * on) & (between >= .2)) >= 2:
+                boundaries[side] = int(bars[neighbor])
+                sparse = False
+            elif sparse:
+                break
+            else:
+                # A single rest can lie between supported bars. Never grow
+                # the correction to the far end of an unsupported rest.
+                sparse = True
+            position = neighbor
+    return boundaries[0], boundaries[1]
+
+
+def _restore_local_phase(audio: sf.SoundFile, beats: list[float], heads: list[float],
+                         source_heads: np.ndarray, activations: dict, fps: float) -> list[dict]:
+    """Refit bars where the model and recording agree on a displaced downbeat."""
+    positions = np.searchsorted(beats, source_heads)
+    head_positions = np.searchsorted(heads, source_heads)
+    period = float(np.median(np.diff(beats[positions[0]:positions[-1] + 1])))
+    model_heads = np.asarray(activations["downbeat"])
+    candidates = []
+    for time in source_heads:
+        center = round(time * fps)
+        radius = round(.65 * period * fps)
+        start, stop = max(0, center - radius), min(len(model_heads), center + radius + 1)
+        if start >= stop or model_heads[start:stop].max() < .2:
+            candidates.append(None)
+            continue
+        candidate = (start + int(np.argmax(model_heads[start:stop]))) / fps
+        times, features = _accent_features(audio, time - period, time + period)
+        nearby = abs(times - candidate) <= .15 * period
+        previous = abs(times - time) <= .15 * period
+        if not nearby.any() or not previous.any():
+            candidates.append(None)
+            continue
+        foreground = features[:, nearby].max(axis=1)
+        scale = np.percentile(features, 95, axis=1)
+        original = features[:, previous].max(axis=1)
+        moved = abs(candidate - time) >= .25 * period
+        audible = (foreground >= np.maximum(scale, 1e-6)).any()
+        if not audible or (moved and not (foreground > 2 * original).any()):
+            candidates.append(None)
+        else:
+            candidates.append(candidate)
+
+    rebuilt = []
+    index = 0
+    while index < len(candidates):
+        candidate = candidates[index]
+        if candidate is None or abs(candidate - source_heads[index]) < .25 * period:
+            index += 1
+            continue
+        first = index
+        direction = np.sign(candidate - source_heads[index])
+        while index < len(candidates) and candidates[index] is not None:
+            if (candidates[index] - source_heads[index]) * direction < .25 * period:
+                break
+            index += 1
+        if index - first < 3 or first == 0 or index >= len(candidates):
+            continue
+        left, right = first - 1, index
+        anchors = candidates[left:right + 1]
+        if any(value is None for value in anchors):
+            continue
+        if (abs(anchors[0] - source_heads[left]) >= .25 * period
+                or abs(anchors[-1] - source_heads[right]) >= .25 * period):
+            continue
+        # Retain the boundary beats. Interior anchors represent repeated
+        # downbeat attacks and determine timing without altering the meter.
+        anchors[0], anchors[-1] = source_heads[left], source_heads[right]
+        if np.max(abs(np.diff(anchors) / np.diff(positions[left:right + 1]) / period - 1)) > .12:
+            continue
+        for i, (start, end) in enumerate(zip(anchors, anchors[1:]), start=left):
+            a, b = positions[i:i + 2]
+            beats[a:b] = np.round(np.linspace(start, end, b - a, endpoint=False), 3).tolist()
+        for i in range(left + 1, right + 1):
+            a, b = positions[i - 1:i + 1]
+            first_head = head_positions[i - 1]
+            heads[first_head:first_head + 2] = [beats[a], beats[(a + b) // 2]]
+        rebuilt.append({"start": float(anchors[0]), "end": float(anchors[-1]), "downbeats": anchors[1:-1]})
+    return rebuilt

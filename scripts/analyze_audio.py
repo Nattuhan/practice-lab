@@ -66,7 +66,7 @@ def resolve_analysis_tempo(data: dict, audio_path: Path, activations: dict | Non
     # Reuse inference but recompute from its original timestamps. The
     # constant pass can already have inserted beats or normalized an alias.
     variable = resolve_variable_meter(measured("variable"), activations, fps, audio_path)
-    variable = resolve_local_half_time(variable, audio_path)
+    variable = resolve_local_half_time(variable, audio_path, activations, fps)
     if fallback is not None:
         beats = np.asarray(variable["beats"], dtype=float)
         if len(beats) < 2 or not np.all(np.isfinite(beats)) or np.any(np.diff(beats) <= 0):

@@ -3,7 +3,9 @@ import pytest
 import soundfile as sf
 from scipy.signal import butter, sosfilt
 
-from practice_lab.metrical_tempo import resolve_local_half_time, resolve_tempo_octave
+from practice_lab.metrical_tempo import (
+    _extend_local_pulse, _restore_local_phase, resolve_local_half_time, resolve_tempo_octave,
+)
 
 
 def write_drums(path, period, offset, count=192, *, hats=True, snare_first=False,
@@ -83,6 +85,55 @@ def test_repairs_local_half_time_only_with_sustained_backbeat(tmp_path, period, 
         assert resolve_local_half_time(result, audio) == result
     else:
         assert result is original
+
+
+@pytest.mark.parametrize('confirm_with_audio', [False, True])
+def test_local_phase_requires_repeated_audible_downbeats(tmp_path, confirm_with_audio):
+    path = tmp_path / 'phase-evidence.wav'
+    offset, period, rate, fps = .23, .30, 8000, 100
+    beats = np.round(offset + np.arange(33) * period, 3).tolist()
+    heads = beats[::4]
+    old_heads = np.asarray(beats[::8])
+    shifted = old_heads + np.array([0, -.13, -.14, -.15, 0])
+    features = np.zeros(round((beats[-1] + 1) * fps))
+    features[np.rint(shifted * fps).astype(int)] = .65
+    samples = np.zeros(round((beats[-1] + 1) * rate), dtype=np.float32)
+    time = np.arange(round(.1 * rate)) / rate
+    attack = np.sin(2 * np.pi * 90 * time) * np.exp(-time * 90)
+    for beat in shifted if confirm_with_audio else old_heads:
+        start = round(beat * rate)
+        samples[start:start + len(attack)] = attack
+    sf.write(path, samples, rate, subtype='FLOAT')
+
+    with sf.SoundFile(path) as audio:
+        anchors = _restore_local_phase(audio, beats, heads, old_heads, {"downbeat": features}, fps)
+
+    if confirm_with_audio:
+        assert anchors == [{"start": old_heads[0], "end": old_heads[-1],
+                            "downbeats": np.round(shifted[1:-1], 3).tolist()}]
+        np.testing.assert_allclose(beats[::8], shifted)
+        assert heads == beats[::4]
+    else:
+        assert anchors == []
+        assert heads == beats[::4]
+        np.testing.assert_array_equal(beats[::8], old_heads)
+
+
+def test_local_pulse_extends_through_equal_accents_and_stops_at_slow_backbeat(tmp_path):
+    period, offset = .36, .24
+    path = tmp_path / 'mixed-pulse.wav'
+    other = tmp_path / 'equal-accents.wav'
+    write_drums(path, period, offset, count=129, slow_windows={0, 3})
+    write_drums(other, period, offset, count=129, four_on_floor=True)
+    audio, rate = sf.read(path)
+    even, _ = sf.read(other)
+    first, last = (round((offset + index * period) * rate) for index in (32, 64))
+    audio[first:last] = even[first:last]
+    sf.write(path, audio, rate, subtype='FLOAT')
+    beats = offset + np.arange(65) * (2 * period)
+    bars = np.arange(0, len(beats), 4)
+    with sf.SoundFile(path) as source:
+        assert _extend_local_pulse(source, beats, bars, 32, 48) == (16, 48)
 
 
 def add_pitched_pulses(path, period, offset, count, *, bass_on_every_pulse=True):
