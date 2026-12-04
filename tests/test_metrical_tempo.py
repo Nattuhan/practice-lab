@@ -91,8 +91,10 @@ def test_repairs_local_half_time_only_with_sustained_backbeat(tmp_path, period, 
         assert result is original
 
 
-@pytest.mark.parametrize('confirm_with_audio', [False, True])
-def test_local_phase_requires_repeated_audible_downbeats(tmp_path, confirm_with_audio):
+@pytest.mark.parametrize(('confirm_with_audio', 'repeated_model_evidence'), [
+    (False, True), (True, False), (True, True),
+])
+def test_local_phase_requires_repeated_audible_downbeats(tmp_path, confirm_with_audio, repeated_model_evidence):
     path = tmp_path / 'phase-evidence.wav'
     offset, period, rate, fps = .23, .30, 8000, 100
     beats = np.round(offset + np.arange(33) * period, 3).tolist()
@@ -100,7 +102,8 @@ def test_local_phase_requires_repeated_audible_downbeats(tmp_path, confirm_with_
     old_heads = np.asarray(beats[::8])
     shifted = old_heads + np.array([0, -.13, -.14, -.15, 0])
     features = np.zeros(round((beats[-1] + 1) * fps))
-    features[np.rint(shifted * fps).astype(int)] = [.65, .17, .19, .18, .65]
+    confidence = [.17, .11, .18] if repeated_model_evidence else [.11, .12, .11]
+    features[np.rint(shifted * fps).astype(int)] = [.65, *confidence, .65]
     samples = np.zeros(round((beats[-1] + 1) * rate), dtype=np.float32)
     time = np.arange(round(.1 * rate)) / rate
     attack = np.sin(2 * np.pi * 90 * time) * np.exp(-time * 90)
@@ -114,7 +117,7 @@ def test_local_phase_requires_repeated_audible_downbeats(tmp_path, confirm_with_
             "localTempoOctaveResolution": [{"start": beats[0], "end": beats[-1]}]}
     result = resolve_local_half_time(data, path, {"beat": features, "downbeat": features}, fps)
 
-    if confirm_with_audio:
+    if confirm_with_audio and repeated_model_evidence:
         assert result["localTempoPhaseAnchors"] == [
             {"start": old_heads[0], "end": old_heads[-1],
              "downbeats": np.round(shifted[1:-1], 3).tolist()}]

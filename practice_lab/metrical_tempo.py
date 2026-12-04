@@ -840,14 +840,18 @@ def _restore_local_phase(audio: sf.SoundFile, beats: list[float], heads: list[fl
     period = float(np.median(np.diff(beats[positions[0]:positions[-1] + 1])))
     model_heads = np.asarray(activations["downbeat"])
     candidates = []
+    confidence = []
     for time in source_heads:
         center = round(time * fps)
         radius = round(.65 * period * fps)
         start, stop = max(0, center - radius), min(len(model_heads), center + radius + 1)
-        if start >= stop or model_heads[start:stop].max() < .15:
+        if start >= stop:
             candidates.append(None)
+            confidence.append(0.)
             continue
         candidate = (start + int(np.argmax(model_heads[start:stop]))) / fps
+        strength = float(model_heads[round(candidate * fps)])
+        confidence.append(strength)
         times, features = _accent_features(audio, time - period, time + period)
         nearby = abs(times - candidate) <= .15 * period
         previous = abs(times - time) <= .15 * period
@@ -859,11 +863,9 @@ def _restore_local_phase(audio: sf.SoundFile, beats: list[float], heads: list[fl
         original = features[:, previous].max(axis=1)
         moved = abs(candidate - time) >= .25 * period
         audible = (foreground >= np.maximum(scale, 1e-6)).any()
-        # A quieter downbeat can still be decisive when both the model and
-        # onset strength favor it over the tracked head, for several bars.
-        if (not audible or (moved and (
-                model_heads[round(candidate * fps)] < 2 * model_heads[center]
-                or not (foreground > 2 * original).any()))):
+        baseline = model_heads[center] if 0 <= center < len(model_heads) else 0.
+        supports_shift = strength > 2 * baseline and (foreground > 2 * original).any()
+        if not audible or (not supports_shift if moved else strength < .15):
             candidates.append(None)
         else:
             candidates.append(candidate)
@@ -882,6 +884,11 @@ def _restore_local_phase(audio: sf.SoundFile, beats: list[float], heads: list[fl
                 break
             index += 1
         if index - first < 3 or first == 0 or index >= len(candidates):
+            continue
+        # Measure confidence over the recurring phrase. Independent audio
+        # and the model must agree at each moved head, but one lower model
+        # score must not split an otherwise well-supported rhythm.
+        if np.median(confidence[first:index]) < .15:
             continue
         left, right = first - 1, index
         anchors = candidates[left:right + 1]
