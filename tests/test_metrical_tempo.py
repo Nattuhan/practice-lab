@@ -206,6 +206,28 @@ def test_promoted_pulse_keeps_a_confirmed_tempo_change(tmp_path):
     assert result is data
 
 
+@pytest.mark.parametrize("offsets", [(.045,) * 7, (.035, -.035, .035, -.035, .035, -.035, .035)])
+def test_promoted_pulse_retunes_a_repeated_phase_bias(tmp_path, offsets):
+    path = tmp_path / "fine-phase.wav"
+    start, period, fps = .4, .32, 100
+    write_drums(path, period, start, count=9, hats=False, four_on_floor=True)
+    actual = start + np.arange(9) * period
+    beats = actual - np.r_[0., offsets, 0.]
+    detections = np.zeros(round((actual[-1] + 1) * fps))
+    detections[np.rint(actual[[0, -1]] * fps).astype(int)] = .7
+    data = {"beats": beats.tolist(), "downbeats": beats[::4].tolist(),
+            "total_bars": len(beats[::4]), "tempoOctaveResolution": {"method": "tempo_segments"},
+            "localTempoOctaveResolution": [{"start": beats[0], "end": beats[-1]}]}
+
+    result = resolve_local_half_time(data, path, {"beat": detections, "downbeat": detections}, fps)
+
+    if offsets[0] == offsets[1]:
+        np.testing.assert_allclose(result["beats"], actual, atol=.018)
+        assert result["downbeats"] == result["beats"][::4]
+    else:
+        assert result is data
+
+
 @pytest.mark.parametrize("period", [.29, .41])
 @pytest.mark.parametrize("extra_beat", [False, True])
 def test_promoted_pulse_decodes_beat_count_from_audio(tmp_path, period, extra_beat):

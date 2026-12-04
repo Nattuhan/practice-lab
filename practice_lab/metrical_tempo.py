@@ -532,12 +532,23 @@ def _track_promoted_pulse(data: dict, audio_path: Path, activations: dict, fps: 
                 following = np.clip(np.searchsorted(decoded, prior), 1, len(decoded) - 1)
                 before, after = decoded[following - 1], decoded[following]
                 nearest = np.where(prior - before <= after - prior, before, after)
-                moved = abs(prior - nearest) >= .24 * local_periods[first:last + 1]
+                period = local_periods[first:last + 1]
+                moved = abs(prior - nearest) >= .24 * period
                 gained = np.interp(nearest, grid, audio_score) - np.interp(prior, grid, audio_score)
-                # Require repeated, independently stronger sound evidence.
-                # The search can find minor onset jitter even in correct data.
-                if (np.count_nonzero(moved) < 2 * meter
-                        or np.median(gained[moved]) < .2):
+                recovered_pulse = np.count_nonzero(moved) >= 2 * meter and np.median(gained[moved]) >= .2
+                # An equally spaced interpolation can have the right count
+                # and still lead or lag the performance for consecutive
+                # beats. Require a common direction and a stronger median
+                # acoustic improvement than for a full pulse displacement.
+                shift = (nearest - prior)[1:-1]
+                interior_gain = gained[1:-1]
+                direction = np.sign(np.median(shift))
+                resolution = np.maximum(2 / fps, .06 * period[1:-1])
+                fine_alignment = (len(decoded) == len(prior) and not moved.any()
+                                  and np.count_nonzero((shift * direction >= resolution)
+                                                       & (interior_gain > .35)) >= meter
+                                  and np.median(interior_gain) >= .6)
+                if not (recovered_pulse or fine_alignment):
                     continue
                 repairs.append((float(start), float(end), decoded, meter))
     if not repairs:
