@@ -6,7 +6,7 @@ import soundfile as sf
 from scipy.signal import butter, sosfilt
 
 from practice_lab.metrical_tempo import (
-    _extend_local_pulse, _restore_harmonic_bridge, _restore_local_phase,
+    _extend_local_pulse, _restore_harmonic_bridge, _restore_interrupted_fast_pulse, _restore_local_phase,
     resolve_local_half_time, resolve_tempo_octave,
 )
 
@@ -172,6 +172,37 @@ def test_harmonic_bridge_requires_pitched_recurrence_at_the_faster_pulse(tmp_pat
         assert result['harmonicBeatBridge'] == {"start": offset, "end": right, "intervals": 24}
         np.testing.assert_allclose(result['beats'][:25], offset + np.arange(25) * period, atol=.001)
         assert result['beats'][24:] == new
+    else:
+        assert result is data
+
+
+@pytest.mark.parametrize('period', [.29, .41])
+@pytest.mark.parametrize('fast_pulse_continues', [False, True])
+def test_joins_fast_passages_only_with_intervening_bar_and_attack_evidence(tmp_path, period, fast_pulse_continues):
+    path = tmp_path / "interrupted-fast-pulse.wav"
+    offset, rate, fps = .24, 8000, 100
+    actual = np.round(offset + np.arange(49) * period, 3)
+    tracked = np.r_[actual[:8], actual[8:40:2], actual[40:]]
+    heads = tracked[::4].tolist()
+    data = {"beats": tracked.tolist(), "downbeats": heads, "total_bars": len(heads),
+            "localTempoOctaveResolution": [{"start": actual[0], "end": actual[8]}]}
+    probability = np.zeros(round((actual[-1] + 1) * fps))
+    head_times = actual[::4] if fast_pulse_continues else tracked[::4]
+    probability[np.rint(head_times * fps).astype(int)] = .75
+    samples = np.zeros(round((actual[-1] + 1) * rate), dtype=np.float32)
+    time = np.arange(round(.15 * rate)) / rate
+    kick = np.sin(2 * np.pi * 65 * time) * np.exp(-time * 35)
+    for beat in actual if fast_pulse_continues else tracked:
+        start = round(beat * rate)
+        samples[start:start + len(kick)] += kick
+    sf.write(path, samples, rate, subtype="FLOAT")
+
+    result = _restore_interrupted_fast_pulse(data, path, {"downbeat": probability}, fps)
+
+    if fast_pulse_continues:
+        assert result["interruptedFastPulse"]["intervals"] == 32
+        np.testing.assert_allclose(result["beats"], actual, atol=.006)
+        assert set(result["downbeats"]) <= set(result["beats"])
     else:
         assert result is data
 

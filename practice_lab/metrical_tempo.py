@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 from scipy.ndimage import median_filter
-from scipy.signal import correlate, resample_poly, stft
+from scipy.signal import correlate, find_peaks, resample_poly, stft
 
 from .constant_meter import _pulse_evidence
 from .timing import bars_from_sections
@@ -348,11 +348,74 @@ def resolve_local_half_time(data: dict, audio_path: Path, activations: dict | No
         adjusted["localTempoPhaseAnchors"] = phase_anchors
     if activations is not None:
         adjusted = _restore_harmonic_bridge(adjusted, audio_path, activations, fps)
+        adjusted = _restore_interrupted_fast_pulse(adjusted, audio_path, activations, fps)
         new_heads = adjusted["downbeats"]
     for key in ("sections", "automaticSections"):
         if key in data:
             adjusted[key] = bars_from_sections(data[key], new_heads)
     return adjusted
+
+
+def _restore_interrupted_fast_pulse(data: dict, audio_path: Path, activations: dict, fps: float) -> dict:
+    """Join two fast passages when audio and intervening bar lines support their pulse."""
+    spans = data.get("localTempoOctaveResolution") or []
+    if not spans or data.get("interruptedFastPulse"):
+        return data
+    beats, heads = np.asarray(data["beats"]), np.asarray(data["downbeats"])
+    meter_positions = np.searchsorted(beats, heads)
+    probability = np.asarray(activations["downbeat"])
+    with sf.SoundFile(audio_path) as audio:
+        for span in spans:
+            left = int(np.searchsorted(heads, span["end"]))
+            if left < 2 or left + 4 >= len(heads) or heads[left] != span["end"]:
+                continue
+            first = meter_positions[left]
+            meter = int(first - meter_positions[left - 1])
+            if meter < 2 or meter_positions[left - 1] - meter_positions[left - 2] != meter:
+                continue
+            reference = float(np.median(np.diff(beats[meter_positions[left - 2]:first + 1])))
+            bar = reference * meter
+            for right in range(left + 3, min(left + 18, len(heads) - 2)):
+                last = meter_positions[right]
+                rest = np.diff(beats[last:meter_positions[right + 2] + 1])
+                if (meter_positions[right + 1] - last == meter
+                        and len(rest) == 2 * meter and np.all(abs(rest / reference - 1) < .12)):
+                    break
+            else:
+                continue
+            if np.median(np.diff(beats[first:last + 1])) < 1.6 * reference:
+                continue
+            start, end = float(heads[left]), float(heads[right])
+            times, accent = _accent_features(audio, start - reference, end + reference)
+            peaks = find_peaks(probability, height=.18, distance=max(1, round(.55 * bar * fps)))[0] / fps
+            candidates = [start]
+            for peak in peaks[(peaks > start + .5 * bar) & (peaks < end - .5 * bar)]:
+                neighboring = abs(times - peak) <= .15 * reference
+                local = abs(times - peak) <= reference
+                if neighboring.any() and np.any(accent[:, neighboring].max(axis=1)
+                                                > np.maximum(np.percentile(accent[:, local], 90, axis=1), 1e-6)):
+                    candidates.append(float(peak))
+            candidates.append(end)
+            counts = [round((b - a) / bar) * meter for a, b in zip(candidates, candidates[1:])]
+            if len(counts) < 5 or any(n < meter or n > 3 * meter or abs((b - a) / n / reference - 1) > .12
+                                     for a, b, n in zip(candidates, candidates[1:], counts)):
+                continue
+            grid = np.concatenate([np.linspace(a, b, n, endpoint=False)
+                                   for a, b, n in zip(candidates, candidates[1:], counts)])
+            pulse = np.sort(np.r_[grid, (grid + np.r_[grid[1:], end]) / 2])
+            accents = _sample_accents(audio, pulse, reference * 1.7)
+            # The classifier supplies bar lines. Sustained bass attacks must
+            # also favor the reconstructed beat over its halfway phase.
+            low = np.minimum(accents[:, 0] / max(np.percentile(accents[:, 0], 90), 1e-7), 2)
+            if np.mean(low[::2]) < np.mean(low[1::2]) + .12:
+                continue
+            grid = np.round(grid, 3)
+            new_heads = np.r_[heads[:left], grid[::meter], heads[right:]].tolist()
+            return {**data, "beats": np.r_[beats[:first], grid, beats[last:]].tolist(),
+                    "downbeats": new_heads, "total_bars": len(new_heads),
+                    "interruptedFastPulse": {"start": start, "end": end, "intervals": len(grid),
+                                             "anchors": candidates}}
+    return data
 
 
 def _restore_harmonic_bridge(data: dict, audio_path: Path, activations: dict, fps: float) -> dict:
