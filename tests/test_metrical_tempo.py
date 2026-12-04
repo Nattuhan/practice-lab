@@ -7,7 +7,7 @@ from scipy.signal import butter, sosfilt
 
 from practice_lab.metrical_tempo import (
     _extend_local_pulse, _follow_audible_pulse, _restore_harmonic_bridge,
-    _restore_interrupted_fast_pulse, _restore_local_phase, find_beat_phase_conflicts,
+    _restore_interrupted_fast_pulse, find_beat_phase_conflicts,
     resolve_local_half_time, resolve_tempo_octave,
 )
 
@@ -100,7 +100,7 @@ def test_local_phase_requires_repeated_audible_downbeats(tmp_path, confirm_with_
     old_heads = np.asarray(beats[::8])
     shifted = old_heads + np.array([0, -.13, -.14, -.15, 0])
     features = np.zeros(round((beats[-1] + 1) * fps))
-    features[np.rint(shifted * fps).astype(int)] = .65
+    features[np.rint(shifted * fps).astype(int)] = [.65, .17, .19, .18, .65]
     samples = np.zeros(round((beats[-1] + 1) * rate), dtype=np.float32)
     time = np.arange(round(.1 * rate)) / rate
     attack = np.sin(2 * np.pi * 90 * time) * np.exp(-time * 90)
@@ -109,17 +109,20 @@ def test_local_phase_requires_repeated_audible_downbeats(tmp_path, confirm_with_
         samples[start:start + len(attack)] = attack
     sf.write(path, samples, rate, subtype='FLOAT')
 
-    with sf.SoundFile(path) as audio:
-        anchors = _restore_local_phase(audio, beats, heads, old_heads, {"downbeat": features}, fps)
+    data = {"beats": beats, "downbeats": heads, "total_bars": len(heads),
+            "tempoOctaveResolution": {"method": "tempo_segments"},
+            "localTempoOctaveResolution": [{"start": beats[0], "end": beats[-1]}]}
+    result = resolve_local_half_time(data, path, {"beat": features, "downbeat": features}, fps)
 
     if confirm_with_audio:
-        assert anchors == [{"start": old_heads[0], "end": old_heads[-1],
-                            "downbeats": np.round(shifted[1:-1], 3).tolist()}]
-        np.testing.assert_allclose(beats[::8], shifted)
-        assert heads == beats[::4]
+        assert result["localTempoPhaseAnchors"] == [
+            {"start": old_heads[0], "end": old_heads[-1],
+             "downbeats": np.round(shifted[1:-1], 3).tolist()}]
+        np.testing.assert_allclose(result["beats"][::8], shifted)
+        assert result["downbeats"] == result["beats"][::4]
+        assert data["beats"][::8] == old_heads.tolist()
     else:
-        assert anchors == []
-        assert heads == beats[::4]
+        assert result is data
         np.testing.assert_array_equal(beats[::8], old_heads)
 
 

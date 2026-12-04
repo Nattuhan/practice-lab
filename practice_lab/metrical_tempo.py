@@ -313,10 +313,28 @@ def resolve_local_half_time(data: dict, audio_path: Path, activations: dict | No
         if activations is None:
             return data
         adjusted = _restore_harmonic_bridge(data, audio_path, activations, fps)
+        beats = adjusted["beats"].copy()
+        heads = adjusted["downbeats"].copy()
+        source_heads = np.asarray(data["downbeats"])
+        source_positions = np.searchsorted(data["beats"], source_heads)
+        phase_anchors = []
+        with sf.SoundFile(audio_path) as audio:
+            for span in data["localTempoOctaveResolution"]:
+                inside = (source_heads >= span["start"]) & (source_heads <= span["end"])
+                # Recover the original detector's heads. Promoted halfway
+                # heads share the grid but do not provide independent anchors.
+                original_heads = source_heads[inside][::2]
+                if (len(original_heads) >= 5
+                        and np.all(np.diff(source_positions[inside]) == 4)):
+                    phase_anchors.extend(_restore_local_phase(
+                        audio, beats, heads, original_heads, activations, fps))
+        if phase_anchors:
+            adjusted = {**adjusted, "beats": beats, "downbeats": heads,
+                        "localTempoPhaseAnchors": phase_anchors}
         if adjusted is not data:
             for key in ("sections", "automaticSections"):
                 if key in data:
-                    adjusted[key] = bars_from_sections(data[key], adjusted["downbeats"])
+                    adjusted[key] = bars_from_sections(adjusted[key], adjusted["downbeats"])
         return adjusted
     if data.get("tempoOctaveResolution") or data.get("localTempoOctaveResolution"):
         return data
@@ -716,7 +734,7 @@ def _restore_local_phase(audio: sf.SoundFile, beats: list[float], heads: list[fl
         center = round(time * fps)
         radius = round(.65 * period * fps)
         start, stop = max(0, center - radius), min(len(model_heads), center + radius + 1)
-        if start >= stop or model_heads[start:stop].max() < .2:
+        if start >= stop or model_heads[start:stop].max() < .15:
             candidates.append(None)
             continue
         candidate = (start + int(np.argmax(model_heads[start:stop]))) / fps
@@ -731,7 +749,11 @@ def _restore_local_phase(audio: sf.SoundFile, beats: list[float], heads: list[fl
         original = features[:, previous].max(axis=1)
         moved = abs(candidate - time) >= .25 * period
         audible = (foreground >= np.maximum(scale, 1e-6)).any()
-        if not audible or (moved and not (foreground > 2 * original).any()):
+        # A quieter downbeat can still be decisive when both the model and
+        # onset strength favor it over the tracked head, for several bars.
+        if (not audible or (moved and (
+                model_heads[round(candidate * fps)] < 2 * model_heads[center]
+                or not (foreground > 2 * original).any()))):
             candidates.append(None)
         else:
             candidates.append(candidate)
