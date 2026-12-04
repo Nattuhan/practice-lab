@@ -6,6 +6,7 @@ import json
 import os
 import random
 import sys
+import tempfile
 import warnings
 from pathlib import Path
 
@@ -18,7 +19,8 @@ sys.path.insert(0, str(REPO_ROOT))
 # in the installed runtime. Otherwise app updates silently run old beat repair.
 import practice_lab
 practice_lab.__path__.insert(0, str(REPO_ROOT / "practice_lab"))
-for module_name in ("compute_device", "jpop_sections", "timing", "audio_timing", "metrical_tempo", "constant_meter", "constant_tempo", "variable_meter"):
+for module_name in ("compute_device", "jpop_sections", "timing", "audio_timing", "metrical_tempo",
+                    "constant_meter", "constant_tempo", "variable_meter", "pulse_phase"):
     sys.modules.pop(f"practice_lab.{module_name}", None)
 
 import numpy as np
@@ -41,6 +43,7 @@ from practice_lab.jpop_sections import merge_clipped_duplicate_section, refine_j
 from practice_lab.timing import normalize_tempo_grid
 from practice_lab.audio_timing import refine_timing_from_audio
 from practice_lab.metrical_tempo import find_beat_phase_conflicts, resolve_local_half_time, resolve_tempo_octave
+from practice_lab.pulse_phase import resolve_subdivision_phase
 from practice_lab.constant_meter import ConstantBarAlignmentError
 from practice_lab.constant_tempo import ConstantTempoFitError, constant_tempo_conflict, enforce_constant_tempo
 from practice_lab.variable_meter import resolve_variable_meter
@@ -86,7 +89,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", choices=("auto", "cuda", "mps", "cpu"), default="auto")
     parser.add_argument("--tempo-mode", choices=("constant", "variable"), default="constant")
     args = parser.parse_args(argv)
+    with tempfile.TemporaryDirectory(prefix="practice-lab-analyze-") as work:
+        return analyze_file(args, Path(work))
 
+
+def analyze_file(args, work: Path) -> int:
     mp3_path = Path(args.audio_path).resolve()
     device = select_torch_device(args.device, torch)
 
@@ -101,6 +108,8 @@ def main(argv: list[str] | None = None) -> int:
         # in this process; the model's inference and outputs are unchanged.
         return allin1fix.analyze(str(mp3_path), device=selected_device,
                                 include_activations=True,
+                                demix_dir=work / "demix", spec_dir=work / "spec",
+                                keep_byproducts=True,
                                 multiprocess=False)
 
     with contextlib.redirect_stdout(sys.stderr):
@@ -173,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
         from allin1fix.config import Config
         fps = Config().fps
     data = resolve_analysis_tempo(data, mp3_path, activations, fps)
+    data = resolve_subdivision_phase(data, work / "demix" / "htdemucs" / mp3_path.stem)
     data = merge_clipped_duplicate_section(data)
     phase_conflicts = find_beat_phase_conflicts(data, mp3_path, activations, fps)
     if phase_conflicts:
