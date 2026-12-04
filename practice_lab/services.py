@@ -1266,6 +1266,9 @@ def _finalize_analyzer_timing(analysis: dict, requested_mode: str) -> dict:
     # produce variable timestamps, which must never be normalized as constant.
     result = {"tempoMode": requested_mode, **analysis}
     result.pop("device", None)
+    if conflicts := result.get("beatPhaseConflicts"):
+        conflict = conflicts[0]
+        raise ValueError(f"{conflict['start']:.2f}〜{conflict['end']:.2f}秒で拍と裏拍の判定が競合しているため、解析結果を確定できませんでした")
     return normalize_tempo_grid(result)
 
 
@@ -1275,22 +1278,48 @@ def reanalyze_saved_audio(video_id: str, job_id: str | None = None, *, tempo_mod
     job_id = job_id or video_id
     result_file = DATA_RESULTS_DIR / f"{video_id}.json"
     previous = json.loads(result_file.read_text(encoding="utf-8"))
+    timing_keys = ("beats", "downbeats", "bpm", "tempoMode", "sections", "automaticSections")
+    original_timing = [previous.get(key) for key in timing_keys]
     # Only the user's analysis preference is reused, never previous beat edits.
     tempo_mode = validate_tempo_mode(tempo_mode or previous.get("requestedTempoMode") or previous.get("tempoMode") or "constant")
     raise_if_job_canceled(job_id)
     analysis = _finalize_analyzer_timing(
         run_analyzer(DATA_AUDIO_DIR / f"{video_id}.wav", video_id, job_id=job_id, tempo_mode=tempo_mode), tempo_mode)
     raise_if_job_canceled(job_id)
+    for key, minimum in (("beats", 2), ("downbeats", 0)):
+        values = analysis.get(key) or []
+        if (len(values) < minimum or any(not math.isfinite(value) or value < 0 for value in values)
+                or any(a >= b for a, b in zip(values, values[1:]))):
+            raise ValueError("再解析で有効な拍列を取得できなかったため、保存結果を保持しました")
     # Keep library/source metadata, never feed previous beat edits or diagnostics
     # back into inference. Reload here to retain edits made while it was running.
     # Artwork is source metadata too; dropping it here erases library thumbnails
     # when the rebuilt manifest replaces the previous entry.
-    previous = json.loads(result_file.read_text(encoding="utf-8"))
+    previous_bytes = result_file.read_bytes()
+    previous = json.loads(previous_bytes)
+    if [previous.get(key) for key in timing_keys] != original_timing:
+        raise ValueError("再解析中に拍や区間が編集されたため、その編集を保持しました")
     metadata_keys = ("id", "title", "sourceType", "sourceVideoId", "analysisStartSec",
                      "analysisEndSec", "originalFilename", "thumbnailUrl", "assets", "tags", "lastOpenedAt")
     data = attach_session_assets({**{key: previous[key] for key in metadata_keys if key in previous}, **analysis})
     set_job_status(job_id, "saving", "Saving results")
-    save_json(result_file, data)
+    backups = DATA_RESULTS_DIR / ".backups"
+    backups.mkdir(exist_ok=True)
+    if [data.get(key) for key in timing_keys] != original_timing:
+        # Keep a recovery point while allowing validated new timing to win.
+        with tempfile.NamedTemporaryFile(dir=backups, prefix=f"{video_id}-before-reanalysis-",
+                                         suffix=".json", delete=False) as backup:
+            backup.write(previous_bytes)
+    with tempfile.NamedTemporaryFile(dir=backups, suffix=".tmp", delete=False) as staged:
+        staged_path = Path(staged.name)
+    try:
+        save_json(staged_path, data)
+        raise_if_job_canceled(job_id)
+        if result_file.read_bytes() != previous_bytes:
+            raise ValueError("保存直前に結果が編集されたため、その編集を保持しました")
+        staged_path.replace(result_file)
+    finally:
+        staged_path.unlink(missing_ok=True)
     update_manifest(build_manifest_entry(data, entry_date=date.today().isoformat()))
     export_static_assets()
     cleanup_analysis_workdir(video_id)

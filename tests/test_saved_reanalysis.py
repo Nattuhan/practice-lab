@@ -47,8 +47,18 @@ class SavedReanalysisTests(unittest.TestCase):
                 self.assertEqual(updated['tempoMode'], 'constant')
                 for mock in forbidden:
                     mock.assert_not_called()
+                backup, = (result.parent / ".backups").glob("sample-before-reanalysis-*.json")
+                self.assertEqual(json.loads(backup.read_text()), old)
                 # A failed analysis must leave the prior successful result available.
                 before = result.read_bytes()
+                analyzer.return_value = {**fresh, 'beatPhaseConflicts': [{'start': 2, 'end': 6}]}
+                with self.assertRaisesRegex(ValueError, '拍と裏拍'):
+                    services.reanalyze_saved_audio('sample')
+                self.assertEqual(result.read_bytes(), before)
+                analyzer.return_value = {**fresh, 'beats': []}
+                with self.assertRaisesRegex(ValueError, '有効な拍列'):
+                    services.reanalyze_saved_audio('sample')
+                self.assertEqual(result.read_bytes(), before)
                 analyzer.side_effect = RuntimeError('inference failed')
                 with self.assertRaises(RuntimeError):
                     services.reanalyze_saved_audio('sample')
