@@ -1,4 +1,4 @@
-import { countVoiceSamples, normalizeVoicePitch } from './count-voice.js';
+import { countVoiceBeatAnchor, countVoiceSamples, normalizeVoicePitch } from './count-voice.js';
 import { clickRendererWorkletSource, normalizeClickPitch, normalizeClickSound } from './click-renderer-worklet-source.js';
 
 // Carry every part and the click as channels of ONE media file. Chromium's pitch
@@ -40,9 +40,18 @@ export const alignedWav = async (buffer, beats, { tracks = [], counts = [], voic
   const positions = [...new Set(beats.filter(Number.isFinite).filter(t => t >= 0).map(t => Math.round(t * sampleRate)))].sort((a, b) => a - b);
   const voices = countVoiceSamples(sampleRate, normalizeVoicePitch(voicePitch));
   const numbers = new Map(beats.map((time, index) => [Math.round(time * sampleRate), counts[index]]));
-  const events = positions.map((position, index) => {
-    const wave = voices[numbers.get(position)];
-    return { position, wave, length: Math.min(wave?.length || 0, (positions[index + 1] ?? length) - position) };
+  // On a spoken count, the voiced syllable marks the beat. Keep the preceding
+  // consonant where there is room, including across PCM chunk boundaries.
+  const placements = positions.map((beat, index) => {
+    const count = numbers.get(beat);
+    const wordStart = beat - countVoiceBeatAnchor(count, sampleRate, voicePitch);
+    const position = Math.max(0, wordStart, positions[index - 1] ?? 0);
+    return { position, skip: position - wordStart, wave: voices[count] };
+  });
+  const events = placements.map((event, index) => {
+    const end = placements[index + 1]?.position ?? length;
+    const remaining = (event.wave?.length ?? 0) - event.skip;
+    return { ...event, length: Math.max(0, Math.min(remaining, end - event.position)) };
   });
   const chunks = [header];
   let voiceIndex = 0;
@@ -67,8 +76,9 @@ export const alignedWav = async (buffer, beats, { tracks = [], counts = [], voic
     for (let j = voiceIndex; j < events.length && events[j].position < start + count; j++) {
       const event = events[j], offset = event.position - start;
       for (let k = Math.max(0, -offset); k < event.length && offset + k < count; k++) {
-        const fade = Math.min(1, (event.length - k) / (sampleRate * .005));
-        samples[(offset + k) * channels + channels - 1] = event.wave[k] * fade;
+      const fade = Math.min(1, (event.length - k) / (sampleRate * .005),
+        event.skip ? k / (sampleRate * .002) : 1);
+      samples[(offset + k) * channels + channels - 1] = event.wave[event.skip + k] * fade;
       }
     }
     chunks.push(samples);

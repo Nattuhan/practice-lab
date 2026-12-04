@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { VOICE_PITCH_IDS, beatCounts, completeOpeningClickBar, countVoiceSamples, normalizeVoicePitch } from '../src/count-voice.js';
+import { VOICE_PITCH_IDS, beatCounts, completeOpeningClickBar, countVoiceBeatAnchor, countVoiceSamples, normalizeVoicePitch } from '../src/count-voice.js';
 import { alignedWav } from '../src/aligned-click.js';
 import { audibleOpeningStart } from '../src/opening-audio.js';
 
@@ -143,7 +143,8 @@ test('補った1・2は無音の元音源と別のクリック・読み上げチ
   for (const [time, count] of [[2, 1], [2.5, 2], [3, 3], [3.5, 4]]) {
     const start = Math.round(time * sampleRate), word = voices[count];
     assert.ok(pcm.slice(start * 4, (start + 400) * 4).some((value, i) => i % 4 === 2 && Math.abs(value) > .01));
-    for (let k = 50; k < word.length - 50; k++) assert.equal(pcm[(start + k) * 4 + 3], word[k]);
+    const anchor = countVoiceBeatAnchor(count, sampleRate);
+    for (let k = 50; k < word.length - 50; k++) assert.equal(pcm[(start - anchor + k) * 4 + 3], word[k]);
   }
 });
 
@@ -157,9 +158,10 @@ test('読み上げ音声は楽曲と独立した同期チャンネルに収録�
   const voices = countVoiceSamples(sampleRate);
   for (let index = 0; index < beats.length; index++) {
     const start = Math.round(beats[index] * sampleRate), word = voices[counts[index]];
-    for (let k = 50; k < Math.min(word.length - 50, length - start); k++) {
-      assert.equal(pcm[(start+k)*4+3],word[k]);
-      assert.equal(pcm[(start+k)*4],0);
+    const spokenStart = start - countVoiceBeatAnchor(counts[index], sampleRate);
+    for (let k = 50; k < Math.min(word.length - 50, length - spokenStart); k++) {
+      assert.equal(pcm[(spokenStart+k)*4+3],word[k]);
+      assert.equal(pcm[(spokenStart+k)*4],0);
     }
   }
 });
@@ -174,6 +176,22 @@ test('高めの読み上げは専用音声を同期チャンネルへ収録す�
   assert.equal(normalizeVoicePitch('unknown'), 'standard');
   const blob = await alignedWav(original, [.1], { counts: [1], voicePitch: 'high' });
   const pcm = new Float32Array(await blob.arrayBuffer(), 44);
-  const start = Math.round(.1 * sampleRate);
+  const start = Math.round(.1 * sampleRate) - countVoiceBeatAnchor(1, sampleRate, 'high');
   for (let k = 50; k < high.length - 50; k++) assert.equal(pcm[(start + k) * 4 + 3], high[k]);
+});
+
+test('拍に合わせた読み上げは先頭の切り詰めとPCMの境界をまたいでも同期する', async () => {
+  const sampleRate = 48000, length = 2 * sampleRate;
+  const original = { sampleRate, length, numberOfChannels: 1, getChannelData: () => new Float32Array(length) };
+  const counts = [4, 3], beats = [0, 1.02];
+  const blob = await alignedWav(original, beats, { counts, voicePitch: 'high' });
+  const pcm = new Float32Array(await blob.arrayBuffer(), 44);
+  const voices = countVoiceSamples(sampleRate, 'high');
+  const firstAnchor = countVoiceBeatAnchor(4, sampleRate, 'high');
+  const secondAnchor = countVoiceBeatAnchor(3, sampleRate, 'high');
+  assert.ok(firstAnchor > sampleRate * .05);
+  assert.equal(pcm[200 * 4 + 3], voices[4][firstAnchor + 200]);
+  const secondBeat = Math.round(beats[1] * sampleRate);
+  assert.equal(pcm[secondBeat * 4 + 3], voices[3][secondAnchor]);
+  assert.equal(pcm[(sampleRate - 1) * 4 + 3], voices[3][secondAnchor + sampleRate - 1 - secondBeat]);
 });

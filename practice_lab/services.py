@@ -687,11 +687,21 @@ def create_export_click_track(
     sample_rate = 44100
     voices = {}
     voice_rate = sample_rate
-    if click_sound in {"voice", "voice-high"}:
-        from .count_voice import voice_samples
-        voice_rate, voices = voice_samples(
-            'high' if click_sound == 'voice-high' or voice_pitch == 'high' else 'standard'
-        )
+    spoken = click_sound in {"voice", "voice-high"}
+    positions = [round(time * sample_rate) for time in click_times]
+    placements = []
+    if spoken:
+        if click_counts is None or len(click_counts) != len(positions):
+            raise ValueError("読み上げの拍番号が不正です")
+        from .count_voice import voice_beat_anchors, voice_samples
+        variant = 'high' if click_sound == 'voice-high' or voice_pitch == 'high' else 'standard'
+        voice_rate, voices = voice_samples(variant)
+        anchors = voice_beat_anchors(variant)
+        for index, (beat, count) in enumerate(zip(positions, click_counts)):
+            lead = math.floor(anchors.get(count, 0) * sample_rate / voice_rate + .5)
+            word_start = beat - lead
+            start = max(0, word_start, positions[index - 1] if index else 0)
+            placements.append((start, start - word_start, voices.get(count)))
     click_duration = max(len(v) for v in voices.values()) / voice_rate if voices else 0.055
     total_frames = max(1, math.ceil((click_times[-1] + click_duration) * sample_rate))
     samples = array("h", [0]) * total_frames
@@ -699,20 +709,20 @@ def create_export_click_track(
     # Keep the visible volume scale unchanged while raising the click source by 1.2x.
     peak = 32767 * (volume / 100) * 0.72 * 1.2
     classic_frequency = {"low": 1200, "standard": 1800, "high": 2400}[click_pitch]
-    for index, click_time in enumerate(click_times):
-        start_frame = round(click_time * sample_rate)
-        if click_sound in {"voice", "voice-high"}:
-            word = voices.get((click_counts or [])[index])
+    for index, start_frame in enumerate(positions):
+        if spoken:
+            start_frame, skipped, word = placements[index]
             if word is None:
                 continue
-            next_frame = round(click_times[index + 1] * sample_rate) if index + 1 < len(click_times) else total_frames
-            frames = min(math.ceil(len(word) * sample_rate / voice_rate), next_frame - start_frame)
+            next_frame = placements[index + 1][0] if index + 1 < len(placements) else total_frames
+            frames = min(math.ceil(len(word) * sample_rate / voice_rate) - skipped, next_frame - start_frame)
             for offset in range(frames):
-                position = offset * voice_rate / sample_rate
+                position = (offset + skipped) * voice_rate / sample_rate
                 left = min(int(position), len(word) - 1)
                 right = min(left + 1, len(word) - 1)
                 value = word[left] + (word[right] - word[left]) * (position - left)
-                value *= volume / 100 * min(1, (frames - offset) / (sample_rate * .005))
+                value *= volume / 100 * min(1, (frames - offset) / (sample_rate * .005),
+                                             offset / (sample_rate * .002) if skipped else 1)
                 samples[start_frame + offset] = max(-32768, min(32767, round(value)))
             continue
         for offset in range(click_frames):

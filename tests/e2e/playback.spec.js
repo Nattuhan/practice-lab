@@ -5,7 +5,7 @@ import path from 'node:path';
 import ffmpeg from 'ffmpeg-static';
 import { expect, test } from '@playwright/test';
 import { silentWav, baselineResult, baselineSession } from './fixtures.js';
-import { countVoiceSamples } from '../../frontend/src/count-voice.js';
+import { countVoiceBeatAnchor, countVoiceSamples } from '../../frontend/src/count-voice.js';
 
 test.beforeEach(async ({ page }) => {
   await page.route('**/results/manifest.json', route => route.fulfill({ json: [baselineSession] }));
@@ -107,7 +107,8 @@ test('3・4から始まる曲の前の空白にも1・2のクリックと読み�
   });
   const voices = countVoiceSamples(actual.rate);
   for (const [index, count] of [1, 2, 3, 4, 1, 2].entries()) {
-    expect(actual.pulses[index].voice).toEqual([...voices[count].slice(100, 200)]);
+    const anchor = countVoiceBeatAnchor(count, actual.rate);
+    expect(actual.pulses[index].voice).toEqual([...voices[count].slice(anchor + 100, anchor + 200)]);
     expect(actual.pulses[index].tickPeak).toBeGreaterThan(.01);
     expect(actual.pulses[index].music).toBe(0);
   }
@@ -156,7 +157,8 @@ test('最初の検出拍より前に歌声が入る曲も、歌い出す前か�
   });
   const voices = countVoiceSamples(actual.rate);
   for (const [index, count] of [1,2,3,4,1,2,3,4,1].entries()) {
-    expect(actual.voices[index]).toEqual([...voices[count].slice(100, 200)]);
+    const anchor = countVoiceBeatAnchor(count, actual.rate);
+    expect(actual.voices[index]).toEqual([...voices[count].slice(anchor + 100, anchor + 200)]);
   }
   await page.locator('#btn-metro').click();
   await page.locator('#btn-play').click();

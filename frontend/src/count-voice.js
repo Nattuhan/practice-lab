@@ -69,9 +69,14 @@ export const beatCounts = (beats, downbeats) => {
 const cache = new Map();
 export const VOICE_PITCH_IDS = Object.freeze(['standard', 'high']);
 export const normalizeVoicePitch = value => VOICE_PITCH_IDS.includes(value) ? value : 'standard';
+const voiceAsset = variant => variant === 'high' ? highVoiceData : voiceData;
+export const countVoiceBeatAnchor = (count, sampleRate, variant = 'standard') => {
+  const data = voiceAsset(variant);
+  return Math.round((data.beatAnchorSamples?.[count] ?? 0) * sampleRate / data.sampleRate);
+};
 export const countVoiceSamples = (sampleRate, variant = 'standard') => {
   const pitch = normalizeVoicePitch(variant);
-  const data = pitch === 'high' ? highVoiceData : voiceData;
+  const data = voiceAsset(pitch);
   const cacheKey = `${pitch}:${sampleRate}`;
   if (!cache.has(cacheKey)) {
     const voices = {};
