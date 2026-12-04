@@ -12,6 +12,8 @@
 
 ローカルマニフェストは `data/timing-regressions/` などのGit管理外に置く。`audio` と `reference` はマニフェストからの相対パスまたは絶対パス。`tempoMode` を省略すると基準結果の解析設定を使用する。`audioSha256` と `referenceSha256` を記録すると、入力の取り違えや基準の上書きも検出できる。
 
+現行の保存結果が誤っていると分かっている曲は、正解の基準として登録しない。曲全体の正解が未確認でも、音源から測れた箇所は `pulseWindows` に秒単位の `start`・`end` と `minBpm`・`maxBpm` を指定して検査できる。この場合は `reference` を省き、`tempoMode` を明示する。周期の検査を通過した後も、小節頭と曲構成は別途照合する。
+
 ~~~json
 {
   "cases": [

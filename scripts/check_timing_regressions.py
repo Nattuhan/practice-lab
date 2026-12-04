@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import runpy
 import subprocess
@@ -48,17 +49,45 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def check_pulse_windows(result: dict, windows: list[dict]) -> list[dict]:
+    """Check independently established local tempos without a saved reference."""
+    beats = result.get("beats") or []
+    if windows and (any(not math.isfinite(beat) for beat in beats)
+                    or any(a >= b for a, b in zip(beats, beats[1:]))):
+        raise ValueError("candidate has an invalid beat sequence")
+    checks = []
+    for window in windows:
+        start, end = window["start"], window["end"]
+        low, high = window["minBpm"], window["maxBpm"]
+        required = window.get("minCoverage", .9)
+        if not (0 <= start < end and 0 < low <= high and 0 < required <= 1):
+            raise ValueError("invalid pulse window bounds")
+        intervals = [b - a for a, b in zip(beats, beats[1:]) if start <= a < b <= end]
+        coverage = sum(60 / high <= gap <= 60 / low for gap in intervals) / max(1, len(intervals))
+        # A short cluster at the right BPM cannot validate a longer window.
+        # Allow for partial intervals where the window cuts across the grid.
+        minimum = max(4, math.floor((end - start) * low / 60) - 1)
+        checks.append({**window, "intervals": len(intervals), "coverage": round(coverage, 4),
+                       "passed": len(intervals) >= minimum and coverage >= required})
+    return checks
+
+
 def run_case(case: dict, folder: Path, command: list[str], normalize_tempo_grid, device: str, repeat: int,
              candidate_folder: Path | None = None) -> dict:
     audio = (folder / case["audio"]).resolve(strict=True)
-    reference_path = (folder / case["reference"]).resolve(strict=True)
-    reference = json.loads(reference_path.read_bytes())
-    if not reference.get("beats") or not reference.get("downbeats"):
+    reference_path = (folder / case["reference"]).resolve(strict=True) if "reference" in case else None
+    reference = json.loads(reference_path.read_bytes()) if reference_path else None
+    windows = case.get("pulseWindows", [])
+    if reference is None and not windows:
+        raise ValueError("case requires a reviewed reference or independently measured pulse windows")
+    if reference is not None and (not reference.get("beats") or not reference.get("downbeats")):
         raise ValueError("reference must contain beats and downbeats")
-    mode = case.get("tempoMode") or reference.get("requestedTempoMode") or reference.get("tempoMode", "constant")
+    known = reference or {}
+    mode = case.get("tempoMode") or known.get("requestedTempoMode") or known.get("tempoMode", "constant")
     if mode not in {"constant", "variable"}:
         raise ValueError("tempoMode must be constant or variable")
-    audio_hash, reference_hash = _sha256(audio), _sha256(reference_path)
+    audio_hash = _sha256(audio)
+    reference_hash = _sha256(reference_path) if reference_path else None
     if case.get("audioSha256", audio_hash) != audio_hash:
         raise ValueError("audio hash does not match the reference input")
     if case.get("referenceSha256", reference_hash) != reference_hash:
@@ -82,10 +111,11 @@ def run_case(case: dict, folder: Path, command: list[str], normalize_tempo_grid,
             raise ValueError("analyzer produced no result")
         candidate = normalize_tempo_grid({"tempoMode": mode, **json.loads(lines[-1])})
         issues = candidate.get("beatPhaseConflicts") or []
-        difference = compare_timing(reference, candidate)
+        difference = compare_timing(reference, candidate) if reference is not None else {}
         repeat_difference = compare_timing(first, candidate) if first is not None else {}
         attempt = {"differences": difference, "repeatDifferences": repeat_difference,
-                   "beatPhaseConflicts": issues, "device": candidate.get("device")}
+                   "beatPhaseConflicts": issues, "pulseWindows": check_pulse_windows(candidate, windows),
+                   "device": candidate.get("device")}
         if candidate_folder is not None:
             destination = candidate_folder / f"attempt-{index + 1}.json"
             destination.write_text(json.dumps(candidate, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -93,10 +123,11 @@ def run_case(case: dict, folder: Path, command: list[str], normalize_tempo_grid,
         attempts.append(attempt)
         if first is None:
             first = candidate
-    if _sha256(audio) != audio_hash or _sha256(reference_path) != reference_hash:
+    if _sha256(audio) != audio_hash or (reference_path and _sha256(reference_path) != reference_hash):
         raise ValueError("audio or reference changed during verification")
     return {"name": case["name"], "passed": not any(
-                item["differences"] or item["repeatDifferences"] or item["beatPhaseConflicts"] for item in attempts),
+                item["differences"] or item["repeatDifferences"] or item["beatPhaseConflicts"]
+                or not all(check["passed"] for check in item["pulseWindows"]) for item in attempts),
             "tempoMode": mode, "audioSha256": audio_hash, "referenceSha256": reference_hash,
             "attempts": attempts}
 

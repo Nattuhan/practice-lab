@@ -71,3 +71,26 @@ def test_modified_reference_stops_gate_before_analyzer_runs(tmp_path):
     )
     assert completed.returncode == 1
     assert json.loads(completed.stdout)["cases"][0]["error"] == "reference changed after it was registered"
+
+
+def test_reported_song_can_fail_a_local_pulse_check_without_a_reference(tmp_path):
+    audio = tmp_path / "clip.wav"
+    audio.write_bytes(b"input audio")
+    window = {"start": 0, "end": 4, "minBpm": 190, "maxBpm": 210}
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"cases": [{"name": "known half-tempo error", "audio": audio.name,
+                                               "tempoMode": "variable", "pulseWindows": [window]}]}),
+                        encoding="utf-8")
+    analyzer = tmp_path / "half_tempo_analyzer.py"
+    analyzer.write_text('print(\'{"bpm":100,"beats":[0,0.6,1.2,1.8,2.4,3,3.6],"downbeats":[0]}\')',
+                        encoding="utf-8")
+
+    completed = subprocess.run(
+        [sys.executable, str(RUNNER), str(manifest), "--script", str(analyzer)],
+        capture_output=True, text=True, check=False,
+    )
+    assert completed.returncode == 1
+    case, = json.loads(completed.stdout)["cases"]
+    check, = case["attempts"][0]["pulseWindows"]
+    assert check == {**window, "intervals": 6, "coverage": 0, "passed": False}
+    assert case["referenceSha256"] is None
