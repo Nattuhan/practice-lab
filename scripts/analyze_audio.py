@@ -39,7 +39,7 @@ from practice_lab.compute_device import is_acceleration_compatibility_error, sel
 from practice_lab.jpop_sections import refine_jpop_section_labels
 from practice_lab.timing import normalize_tempo_grid
 from practice_lab.audio_timing import refine_timing_from_audio
-from practice_lab.metrical_tempo import resolve_local_half_time, resolve_tempo_octave
+from practice_lab.metrical_tempo import find_beat_phase_conflicts, resolve_local_half_time, resolve_tempo_octave
 from practice_lab.constant_meter import ConstantBarAlignmentError
 from practice_lab.constant_tempo import ConstantTempoFitError, constant_tempo_conflict, enforce_constant_tempo
 from practice_lab.variable_meter import resolve_variable_meter
@@ -169,6 +169,9 @@ def main(argv: list[str] | None = None) -> int:
         from allin1fix.config import Config
         fps = Config().fps
     data = resolve_analysis_tempo(data, mp3_path, activations, fps)
+    phase_conflicts = find_beat_phase_conflicts(data, mp3_path, activations, fps)
+    if phase_conflicts:
+        data["beatPhaseConflicts"] = phase_conflicts
     print(json.dumps(data, ensure_ascii=False))
     return 0
 

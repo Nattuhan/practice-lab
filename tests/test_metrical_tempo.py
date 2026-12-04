@@ -6,7 +6,8 @@ import soundfile as sf
 from scipy.signal import butter, sosfilt
 
 from practice_lab.metrical_tempo import (
-    _extend_local_pulse, _restore_harmonic_bridge, _restore_interrupted_fast_pulse, _restore_local_phase,
+    _extend_local_pulse, _follow_audible_pulse, _restore_harmonic_bridge,
+    _restore_interrupted_fast_pulse, _restore_local_phase, find_beat_phase_conflicts,
     resolve_local_half_time, resolve_tempo_octave,
 )
 
@@ -197,7 +198,7 @@ def test_joins_fast_passages_only_with_intervening_bar_and_attack_evidence(tmp_p
         samples[start:start + len(kick)] += kick
     sf.write(path, samples, rate, subtype="FLOAT")
 
-    result = _restore_interrupted_fast_pulse(data, path, {"downbeat": probability}, fps)
+    result = _restore_interrupted_fast_pulse(data, path, {"beat": probability, "downbeat": probability}, fps)
 
     if fast_pulse_continues:
         assert result["interruptedFastPulse"]["intervals"] == 32
@@ -205,6 +206,40 @@ def test_joins_fast_passages_only_with_intervening_bar_and_attack_evidence(tmp_p
         assert set(result["downbeats"]) <= set(result["beats"])
     else:
         assert result is data
+
+
+@pytest.mark.parametrize("audible", [False, True])
+def test_follows_internal_beat_peaks_only_when_audio_confirms_them(audible):
+    resolution = 100
+    times = np.arange(700) / resolution
+    knots = [1.64, 2.26, 2.89, 3.53, 4.12]
+    frames = np.rint(np.asarray(knots) * resolution).astype(int)
+    probability = np.zeros(len(times))
+    probability[frames] = .55
+    accents = np.zeros((3, len(times)))
+    if audible:
+        accents[:, frames] = 1
+    beats, anchors = _follow_audible_pulse(1, 4.6, 12, times, accents, probability, resolution)
+    assert (beats[0], beats[-1]) == (1, 4.6)
+    if audible:
+        assert anchors == knots
+        np.testing.assert_array_equal(beats[2:-1:2], knots)
+    else:
+        assert anchors == []
+        np.testing.assert_allclose(beats, 1 + np.arange(13) * .3)
+
+
+@pytest.mark.parametrize("shifted", [False, True])
+def test_phase_conflict_gate_requires_classifier_and_audio_agreement(tmp_path, shifted):
+    path = tmp_path / "phase-conflict.wav"
+    period, offset, fps = .32, .24, 100
+    write_drums(path, period, offset, count=40, hats=False)
+    probability = np.zeros(1500)
+    probability[np.rint((offset + np.arange(40) * period) * fps).astype(int)] = .7
+    beats = offset + np.arange(36) * period + (period / 2 if shifted else 0)
+    result = find_beat_phase_conflicts({"beats": beats.tolist()}, path,
+                                       {"beat": probability, "downbeat": probability}, fps)
+    assert bool(result) == shifted
 
 
 def add_pitched_pulses(path, period, offset, count, *, bass_on_every_pulse=True):

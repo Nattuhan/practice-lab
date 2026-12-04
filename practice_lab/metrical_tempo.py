@@ -409,13 +409,85 @@ def _restore_interrupted_fast_pulse(data: dict, audio_path: Path, activations: d
             low = np.minimum(accents[:, 0] / max(np.percentile(accents[:, 0], 90), 1e-7), 2)
             if np.mean(low[::2]) < np.mean(low[1::2]) + .12:
                 continue
+            # Bar lines establish the count. Fit audible beats inside each
+            # bar group as well, so local tempo changes cannot turn a long
+            # interpolated interval into an apparent offbeat.
+            tracked = [_follow_audible_pulse(a, b, n, times, accent, activations["beat"], fps)
+                       for a, b, n in zip(candidates, candidates[1:], counts)]
+            grid = np.concatenate([positions[:-1] for positions, _ in tracked])
+            pulse_anchors = [time for _, knots in tracked for time in knots]
             grid = np.round(grid, 3)
             new_heads = np.r_[heads[:left], grid[::meter], heads[right:]].tolist()
             return {**data, "beats": np.r_[beats[:first], grid, beats[last:]].tolist(),
                     "downbeats": new_heads, "total_bars": len(new_heads),
                     "interruptedFastPulse": {"start": start, "end": end, "intervals": len(grid),
-                                             "anchors": candidates}}
+                                             "anchors": candidates, "pulseAnchors": pulse_anchors}}
     return data
+
+
+def _follow_audible_pulse(start, end, count, times, accents, probability, fps):
+    """Follow repeated, audible classifier peaks without moving bar lines."""
+    grid = np.linspace(start, end, count + 1)
+    if count < 10 or count % 2:
+        return grid, []
+    period = (end - start) / count
+    indexes = np.arange(2, count, 2)
+    peaks = find_peaks(probability, height=.18, distance=max(1, round(.5 * period * fps)))[0]
+    candidates = []
+    for time in grid[indexes]:
+        nearby = peaks[abs(peaks / fps - time) <= .55 * period]
+        if not len(nearby):
+            return grid, []
+        peak = float(nearby[np.argmax(probability[nearby])] / fps)
+        attack = (times >= peak - .08 * period) & (times <= peak + .16 * period)
+        local = abs(times - peak) <= .55 * period
+        if (not attack.any() or not np.any(accents[:, attack].max(axis=1)
+                                           > np.maximum(np.percentile(accents[:, local], 90, axis=1), 1e-6))):
+            return grid, []
+        candidates.append(peak)
+    knots = np.r_[start, candidates, end]
+    # Reject isolated syncopated attacks, a phase swap, and a change to the
+    # inferred beat count. A slower accent can time the intervening beat.
+    if (np.any(abs(np.diff(knots) / (2 * period) - 1) > .22)
+            or np.count_nonzero(abs(grid[indexes] - candidates) >= .25 * period) < 2):
+        return grid, []
+    return np.interp(np.arange(count + 1), np.arange(0, count + 1, 2), knots), candidates
+
+
+def find_beat_phase_conflicts(data: dict, audio_path: Path, activations: dict | None, fps: float) -> list[dict]:
+    """Flag repeated disagreement between the final pulse, the classifier and audio."""
+    beats = np.asarray(data.get("beats") or [], dtype=float)
+    if activations is None or len(beats) < 9:
+        return []
+    between = (beats[:-1] + beats[1:]) / 2
+    on, _ = _pulse_evidence(beats, activations, fps)
+    off, _ = _pulse_evidence(between, activations, fps)
+    conflicts = []
+    with sf.SoundFile(audio_path) as audio:
+        for first in range(0, len(between) - 7, 4):
+            end = first + 8
+            gaps = np.diff(beats[first:end + 1])
+            period = float(np.median(gaps))
+            if period <= 0 or np.any(abs(gaps / period - 1) > .12):
+                continue
+            shifted = (off[first:end] >= .22) & (off[first:end] > 1.5 * on[first:end] + .06)
+            if np.count_nonzero(shifted) < 6:
+                continue
+            candidates = np.sort(np.r_[beats[first:end], between[first:end]])
+            accents = _sample_accents(audio, candidates, period * 1.7)
+            scale = np.percentile(accents, 90, axis=0)
+            power = np.minimum(accents / np.maximum(scale, 1e-7), 2)
+            # A kick or bass attack can be narrowband. The independent
+            # classifier agreement and repeated hits constrain false alerts.
+            supported = np.any((power[1::2] > power[::2] + .35) & (scale > 1e-7), axis=1)
+            if np.count_nonzero(shifted & supported) < 5:
+                continue
+            start, stop = float(beats[first]), float(beats[end])
+            if conflicts and start <= conflicts[-1]["end"]:
+                conflicts[-1]["end"] = stop
+            else:
+                conflicts.append({"start": start, "end": stop})
+    return conflicts
 
 
 def _restore_harmonic_bridge(data: dict, audio_path: Path, activations: dict, fps: float) -> dict:
