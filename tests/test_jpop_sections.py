@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from practice_lab.jpop_sections import refine_jpop_section_labels
+from practice_lab.jpop_sections import merge_clipped_duplicate_section, refine_jpop_section_labels
 from scripts.refine_jpop_sections import refine_library
 
 
@@ -19,6 +19,17 @@ def section(label: str, start: int) -> dict:
 
 
 class JpopSectionLabelTests(unittest.TestCase):
+    def test_clipped_repeated_label_requires_its_own_barline(self):
+        before = {**section("chorus", 1), "start_time": 0, "end_time": 7.4}
+        tail = {**section("chorus", 7), "start_time": 7.4, "end_time": 7.6}
+        source = {"sections": [before, tail], "downbeats": [0, 1.2, 2.4, 3.6, 4.8, 6, 7.2]}
+        merged = merge_clipped_duplicate_section(source)
+        self.assertEqual(len(merged["sections"]), 1)
+        self.assertEqual(merged["sections"][0]["end_time"], 7.6)
+        self.assertEqual(merged["sections"][0]["end_bar"], 7)
+        anchored = {**source, "downbeats": [0, 1.2, 2.4, 3.6, 4.8, 6, 7.4]}
+        self.assertIs(merge_clipped_duplicate_section(anchored), anchored)
+
     def test_last_consecutive_verse_before_chorus_becomes_pre_chorus(self):
         refined, changes = refine_jpop_section_labels(
             [section("intro", 1), section("verse", 9), section("verse", 17), section("chorus", 25)]

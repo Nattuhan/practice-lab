@@ -242,6 +242,39 @@ def test_phase_conflict_gate_requires_classifier_and_audio_agreement(tmp_path, s
     assert bool(result) == shifted
 
 
+@pytest.mark.parametrize("intro_period,main_period", [(.40, .30), (.47, .34)])
+def test_octave_promotion_preserves_other_tempo_runs(tmp_path, intro_period, main_period):
+    path = tmp_path / "variable-speed.wav"
+    intro_path, main_path, outro_path = (tmp_path / f"{part}.wav" for part in ("intro", "main", "outro"))
+    offset = .24
+    start = offset + 32 * intro_period
+    end = start + 192 * main_period
+    write_drums(intro_path, intro_period, offset, count=32)
+    write_drums(main_path, main_period, start, count=192)
+    write_drums(outro_path, intro_period, end, count=24)
+    intro, rate = sf.read(intro_path)
+    main, _ = sf.read(main_path)
+    outro, _ = sf.read(outro_path)
+    samples = outro.copy()
+    samples[:len(main)] += main
+    samples[:len(intro)] += intro
+    sf.write(path, samples, rate, subtype="FLOAT")
+    beats = np.round(np.r_[offset + np.arange(32) * intro_period,
+                           start + np.arange(96) * (2 * main_period),
+                           end + np.arange(24) * intro_period], 3).tolist()
+    original = {"tempoMode": "variable", "bpm": 60 / (2 * main_period),
+                "beats": beats, "downbeats": beats[::4], "total_bars": len(beats[::4])}
+
+    result = resolve_tempo_octave(original, path)
+
+    assert result["tempoOctaveResolution"]["method"] == "tempo_segments"
+    assert result["beats"][:32] == beats[:32]
+    assert result["beats"][-24:] == beats[-24:]
+    np.testing.assert_allclose(result["beats"][32:-24], start + np.arange(192) * main_period, atol=.001)
+    assert result["downbeats"][:8] == beats[:32:4]
+    assert result["downbeats"][-6:] == beats[-24::4]
+
+
 def add_pitched_pulses(path, period, offset, count, *, bass_on_every_pulse=True):
     samples, rate = sf.read(path, dtype='float32')
     t = np.arange(round(.35 * rate)) / rate

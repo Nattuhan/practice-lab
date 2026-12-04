@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from statistics import median
+
+from .timing import bars_from_sections
 
 
 def _canonical_label(value: object) -> str:
@@ -52,3 +55,22 @@ def refine_jpop_section_labels(sections: list[dict]) -> tuple[list[dict], list[d
         index += 1
 
     return refined, changes
+
+
+def merge_clipped_duplicate_section(data: dict) -> dict:
+    """Fold a clipped tail into the same section when it has no new bar line."""
+    sections = data.get("sections") or []
+    heads = data.get("downbeats") or []
+    if len(sections) < 2 or len(heads) < 3:
+        return data
+    preceding, tail = sections[-2:]
+    if _canonical_label(preceding["label"]) != _canonical_label(tail["label"]):
+        return data
+    start, end = tail["start_time"], tail["end_time"]
+    recent = heads[-5:]
+    bar = median(b - a for a, b in zip(recent, recent[1:]))
+    if (end - start >= bar / 2 or abs(start - preceding["end_time"]) > .02
+            or any(start - .05 <= head < end for head in heads)):
+        return data
+    combined = sections[:-2] + [{**preceding, "end_time": end}]
+    return {**data, "sections": bars_from_sections(combined, heads)}

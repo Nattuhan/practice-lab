@@ -135,16 +135,29 @@ def resolve_tempo_octave(data: dict, audio_path: Path) -> dict:
     # contain four bars at the proposed faster pulse, enough to compare repeated
     # accents without requiring a minute of audio before considering an octave.
     window_intervals = 16 if len(beats) >= 65 else 8
+    window_start = 0
+    if data.get("tempoMode") == "variable":
+        expected = 60 / bpm
+        for position in bar_positions:
+            gaps = np.diff(beats[position:position + 13])
+            if len(gaps) == 12 and np.all(abs(gaps / expected - 1) <= .18):
+                # Start the vote on the new clock only when a separate
+                # preceding pulse is established, rather than at a pickup.
+                preceding = np.diff(beats[:position + 1])
+                if len(preceding) >= 8 and abs(np.median(preceding) / expected - 1) > .18:
+                    window_start = int(position)
+                break
 
     def distributed(indexes: list[int]) -> bool:
         # Measure the supported passage, including its final window. Comparing
         # only window starts discards most of the coverage in a short excerpt.
-        return bool(indexes) and indexes[-1] + window_intervals - indexes[0] >= (len(beats) - 1) / 2
+        return (bool(indexes)
+                and indexes[-1] + window_intervals - indexes[0] >= (len(beats) - 1 - window_start) / 2)
 
     with sf.SoundFile(audio_path) as audio:
         # Each vote covers two or four detected bars; process bounded windows instead
         # of retaining a full-song multichannel spectrogram in memory.
-        for index in range(0, len(beats) - window_intervals, window_intervals):
+        for index in range(window_start, len(beats) - window_intervals, window_intervals):
             window = beats[index:index + window_intervals + 1]
             period = float(np.median(np.diff(window)))
             if np.max(abs(np.diff(window) / period - 1)) > .12:
@@ -202,6 +215,13 @@ def resolve_tempo_octave(data: dict, audio_path: Path) -> dict:
         if (len(supported) < (2 / 3) * eligible
                 or not distributed(supported)):
             return data
+    if data.get("tempoMode") == "variable":
+        supported_indexes = [vote[0] for vote in faster] if alternating_support else supported
+        segments = _octave_segments(beats, bar_positions, 60 / bpm, supported_indexes, window_intervals)
+        if segments is not None:
+            if not segments:
+                return data
+            return _expand_octave_segments(data, beats, bar_positions, segments)
     expanded = np.sort(np.r_[beats, (beats[:-1] + beats[1:]) / 2])
     first_bar = int(np.argmin(abs(expanded - downbeats[0])))
     # Retain the detector's bar anchor; if it followed the snare, use the
@@ -244,9 +264,60 @@ def resolve_tempo_octave(data: dict, audio_path: Path) -> dict:
     return adjusted
 
 
+def _octave_segments(beats, bars, period, supported, window_intervals):
+    """Keep an octave decision inside the tracked tempo run that earned it."""
+    boundaries = np.unique(np.r_[0, bars, len(beats) - 1])
+    compatible = np.asarray([
+        abs(float(np.median(np.diff(beats[left:right + 1]))) / period - 1) <= .15
+        for left, right in zip(boundaries, boundaries[1:])
+    ])
+    if np.all(compatible):
+        return None  # The established single-tempo path can still run.
+    # One bar can be uneven at a fill. Two neighboring different bars are
+    # evidence of another tempo and cannot be covered by a later vote.
+    compatible[1:-1] |= compatible[:-2] & compatible[2:]
+    starts = np.flatnonzero(compatible & ~np.r_[False, compatible[:-1]])
+    ends = np.flatnonzero(compatible & ~np.r_[compatible[1:], False]) + 1
+    segments = []
+    for first, last in zip(starts, ends):
+        left, right = int(boundaries[first]), int(boundaries[last])
+        if sum(left <= index and index + window_intervals <= right for index in supported) >= 2:
+            segments.append((left, right))
+    return segments
+
+
+def _expand_octave_segments(data, beats, bars, segments):
+    added_beats, added_heads = [], []
+    spans = []
+    for left, right in segments:
+        added_beats.extend(np.round((beats[left:right] + beats[left + 1:right + 1]) / 2, 3).tolist())
+        for head in bars[(bars >= left) & (bars + 4 <= right)]:
+            added_heads.append(float(beats[head + 2]))
+        spans.append({"start": float(beats[left]), "end": float(beats[right])})
+    adjusted = {**data, "bpm": round(2 * float(data["bpm"]), 1),
+                "beats": sorted(beats.tolist() + added_beats),
+                "downbeats": sorted(data["downbeats"] + added_heads),
+                "total_bars": len(bars) + len(added_heads),
+                "tempoOctaveResolution": {"method": "tempo_segments", "factor": 2},
+                "localTempoOctaveResolution": spans}
+    for key in ("sections", "automaticSections"):
+        if key in data:
+            adjusted[key] = bars_from_sections(data[key], adjusted["downbeats"])
+    return adjusted
+
+
 def resolve_local_half_time(data: dict, audio_path: Path, activations: dict | None = None,
                             fps: float = 100) -> dict:
     """Restore a missed octave only where the faster backbeat repeats locally."""
+    if data.get("tempoOctaveResolution", {}).get("method") == "tempo_segments":
+        if activations is None:
+            return data
+        adjusted = _restore_harmonic_bridge(data, audio_path, activations, fps)
+        if adjusted is not data:
+            for key in ("sections", "automaticSections"):
+                if key in data:
+                    adjusted[key] = bars_from_sections(data[key], adjusted["downbeats"])
+        return adjusted
     if data.get("tempoOctaveResolution") or data.get("localTempoOctaveResolution"):
         return data
     beats = np.asarray(data.get("beats") or [], dtype=float)
@@ -497,7 +568,7 @@ def _restore_harmonic_bridge(data: dict, audio_path: Path, activations: dict, fp
         return data
     beats, heads = np.asarray(data["beats"]), np.asarray(data["downbeats"])
     pulse, head = _pulse_evidence(heads, activations, fps)
-    strong = (pulse >= .25) & (head >= .5)
+    strong = (pulse >= .22) & (head >= .5)
     positions = np.searchsorted(beats, heads)
     with sf.SoundFile(audio_path) as audio:
         for span in spans:

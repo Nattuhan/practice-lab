@@ -36,7 +36,7 @@ import allin1fix
 import torch
 
 from practice_lab.compute_device import is_acceleration_compatibility_error, select_torch_device
-from practice_lab.jpop_sections import refine_jpop_section_labels
+from practice_lab.jpop_sections import merge_clipped_duplicate_section, refine_jpop_section_labels
 from practice_lab.timing import normalize_tempo_grid
 from practice_lab.audio_timing import refine_timing_from_audio
 from practice_lab.metrical_tempo import find_beat_phase_conflicts, resolve_local_half_time, resolve_tempo_octave
@@ -169,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
         from allin1fix.config import Config
         fps = Config().fps
     data = resolve_analysis_tempo(data, mp3_path, activations, fps)
+    data = merge_clipped_duplicate_section(data)
     phase_conflicts = find_beat_phase_conflicts(data, mp3_path, activations, fps)
     if phase_conflicts:
         data["beatPhaseConflicts"] = phase_conflicts
