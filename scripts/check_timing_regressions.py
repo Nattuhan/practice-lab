@@ -1,6 +1,7 @@
 """Reanalyze a local audio corpus in isolation and compare timing to reviewed results."""
 
 import argparse
+from bisect import bisect_left
 import hashlib
 import json
 import math
@@ -72,14 +73,35 @@ def check_pulse_windows(result: dict, windows: list[dict]) -> list[dict]:
     return checks
 
 
+def check_phase_anchors(result: dict, anchors: list[dict]) -> list[dict]:
+    """Check independent beat and downbeat timestamps in addition to tempo."""
+    checks = []
+    tracks = {field: sorted(result.get(field) or []) for field in ("beats", "downbeats")}
+    for anchor in anchors:
+        field, time = anchor["field"], anchor["time"]
+        tolerance = anchor.get("toleranceMs", 40)
+        if field not in tracks or not math.isfinite(time) or time < 0 or not 0 < tolerance < math.inf:
+            raise ValueError("invalid phase anchor")
+        timestamps = tracks[field]
+        position = bisect_left(timestamps, time)
+        neighbors = timestamps[max(0, position - 1):position + 1]
+        closest = min(neighbors, key=lambda value: abs(value - time), default=None)
+        error = abs(closest - time) * 1000 if closest is not None else None
+        checks.append({**anchor, "closestTime": closest,
+                       "errorMs": round(error, 3) if error is not None else None,
+                       "passed": error is not None and error <= tolerance})
+    return checks
+
+
 def run_case(case: dict, folder: Path, command: list[str], normalize_tempo_grid, device: str, repeat: int,
              candidate_folder: Path | None = None) -> dict:
     audio = (folder / case["audio"]).resolve(strict=True)
     reference_path = (folder / case["reference"]).resolve(strict=True) if "reference" in case else None
     reference = json.loads(reference_path.read_bytes()) if reference_path else None
     windows = case.get("pulseWindows", [])
-    if reference is None and not windows:
-        raise ValueError("case requires a reviewed reference or independently measured pulse windows")
+    anchors = case.get("phaseAnchors", [])
+    if reference is None and not windows and not anchors:
+        raise ValueError("case requires a reviewed reference or independently measured pulse evidence")
     if reference is not None and (not reference.get("beats") or not reference.get("downbeats")):
         raise ValueError("reference must contain beats and downbeats")
     known = reference or {}
@@ -115,6 +137,7 @@ def run_case(case: dict, folder: Path, command: list[str], normalize_tempo_grid,
         repeat_difference = compare_timing(first, candidate) if first is not None else {}
         attempt = {"differences": difference, "repeatDifferences": repeat_difference,
                    "beatPhaseConflicts": issues, "pulseWindows": check_pulse_windows(candidate, windows),
+                   "phaseAnchors": check_phase_anchors(candidate, anchors),
                    "device": candidate.get("device")}
         if candidate_folder is not None:
             destination = candidate_folder / f"attempt-{index + 1}.json"
@@ -127,7 +150,8 @@ def run_case(case: dict, folder: Path, command: list[str], normalize_tempo_grid,
         raise ValueError("audio or reference changed during verification")
     return {"name": case["name"], "passed": not any(
                 item["differences"] or item["repeatDifferences"] or item["beatPhaseConflicts"]
-                or not all(check["passed"] for check in item["pulseWindows"]) for item in attempts),
+                or not all(check["passed"] for check in item["pulseWindows"] + item["phaseAnchors"])
+                for item in attempts),
             "tempoMode": mode, "audioSha256": audio_hash, "referenceSha256": reference_hash,
             "attempts": attempts}
 

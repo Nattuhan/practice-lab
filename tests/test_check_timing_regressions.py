@@ -94,3 +94,30 @@ def test_reported_song_can_fail_a_local_pulse_check_without_a_reference(tmp_path
     check, = case["attempts"][0]["pulseWindows"]
     assert check == {**window, "intervals": 6, "coverage": 0, "passed": False}
     assert case["referenceSha256"] is None
+
+
+def test_phase_anchors_gate_rejects_wrong_bar_phase_at_the_right_tempo(tmp_path):
+    audio = tmp_path / "clip.wav"
+    audio.write_bytes(b"input audio")
+    window = {"start": 0, "end": 3, "minBpm": 190, "maxBpm": 210}
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"cases": [{
+        "name": "wrong start of bar", "audio": audio.name, "tempoMode": "variable",
+        "pulseWindows": [window], "phaseAnchors": [
+            {"field": "beats", "time": 1.2}, {"field": "downbeats", "time": 1.2}
+        ],
+    }]}), encoding="utf-8")
+    analyzer = tmp_path / "analyzer.py"
+    result = {"bpm": 200, "beats": [n * .3 for n in range(11)], "downbeats": [.3, 1.5, 2.7]}
+    analyzer.write_text(f"print({json.dumps(result)!r})", encoding="utf-8")
+
+    completed = subprocess.run(
+        [sys.executable, str(RUNNER), str(manifest), "--script", str(analyzer)],
+        capture_output=True, text=True, check=False,
+    )
+
+    assert completed.returncode == 1
+    attempt, = json.loads(completed.stdout)["cases"][0]["attempts"]
+    assert attempt["pulseWindows"][0]["passed"]
+    assert [anchor["passed"] for anchor in attempt["phaseAnchors"]] == [True, False]
+    assert attempt["phaseAnchors"][1]["errorMs"] == 300
