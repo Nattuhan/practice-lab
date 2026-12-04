@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import json
 import os
+import random
 import sys
 import warnings
 from pathlib import Path
@@ -91,6 +92,9 @@ def main(argv: list[str] | None = None) -> int:
 
     def analyze(selected_device: str):
         print(f"[INFO] Starting all-in-one-fix analysis on {selected_device}.", file=sys.stderr, flush=True)
+        # HTDemucs uses Python's RNG to shift the mix before separation.
+        # Keep the model input reproducible, including after a device fallback.
+        random.seed(0)
         # This entry analyzes exactly one track. A spectrogram worker pool
         # cannot parallelize that input, and each frozen macOS worker imports
         # plotting/font discovery before doing useful work. Keep preparation
