@@ -180,6 +180,57 @@ def test_harmonic_bridge_requires_pitched_recurrence_at_the_faster_pulse(tmp_pat
         assert result is data
 
 
+def test_promoted_pulse_keeps_a_confirmed_tempo_change(tmp_path):
+    start, faster, slower, fps = .4, .29, .38, 100
+    change = start + 24 * faster
+    first = tmp_path / "fast.wav"
+    second = tmp_path / "slow.wav"
+    write_drums(first, faster, start, count=24, hats=False, four_on_floor=True)
+    write_drums(second, slower, change, count=24, hats=False, four_on_floor=True)
+    prefix, rate = sf.read(first)
+    samples, _ = sf.read(second)
+    samples[:len(prefix)] += prefix
+    sf.write(second, samples, rate, subtype="FLOAT")
+    beats = np.r_[start + np.arange(24) * faster, change + np.arange(24) * slower]
+    detections = np.zeros(round((beats[-1] + 1) * fps))
+    detections[np.rint(beats[::8] * fps).astype(int)] = .7
+    data = {"beats": beats.tolist(), "downbeats": beats[::4].tolist(),
+            "total_bars": len(beats[::4]), "tempoOctaveResolution": {"method": "tempo_segments"},
+            "localTempoOctaveResolution": [{"start": beats[0], "end": beats[-1]}]}
+
+    result = resolve_local_half_time(data, second, {"beat": detections, "downbeat": detections}, fps)
+
+    assert result is data
+
+
+@pytest.mark.parametrize("period", [.29, .41])
+@pytest.mark.parametrize("extra_beat", [False, True])
+def test_promoted_pulse_decodes_beat_count_from_audio(tmp_path, period, extra_beat):
+    path = tmp_path / "promoted-pulse.wav"
+    start, fps = .4, 100
+    write_drums(path, period, start, count=41, hats=False, four_on_floor=True)
+    source = start + np.arange(41) * period
+    if extra_beat:
+        compressed = np.linspace(source[8], source[11] + .4 * period, 5)[1:]
+        beats = np.r_[source[:9], compressed, source[12:-1] + .4 * period, source[-1]]
+    else:
+        beats = source
+    detections = np.zeros(round((source[-1] + 1) * fps))
+    detections[round(start * fps)] = .7
+    data = {"beats": beats.tolist(), "downbeats": beats[::4].tolist(),
+            "total_bars": len(beats[::4]), "tempoOctaveResolution": {"method": "tempo_segments"},
+            "localTempoOctaveResolution": [{"start": beats[0], "end": beats[-1]}]}
+
+    result = resolve_local_half_time(data, path, {"beat": detections, "downbeat": detections}, fps)
+
+    if extra_beat:
+        np.testing.assert_allclose(result["beats"], source, atol=.025)
+        assert result["downbeats"] == result["beats"][::4]
+        assert result["total_bars"] == len(source[::4])
+    else:
+        assert result is data
+
+
 @pytest.mark.parametrize('period', [.29, .41])
 @pytest.mark.parametrize('fast_pulse_continues', [False, True])
 def test_joins_fast_passages_only_with_intervening_bar_and_attack_evidence(tmp_path, period, fast_pulse_continues):

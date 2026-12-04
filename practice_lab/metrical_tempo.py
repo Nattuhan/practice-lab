@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
-from scipy.ndimage import median_filter
+from scipy.ndimage import maximum_filter1d, median_filter, percentile_filter
 from scipy.signal import correlate, find_peaks, resample_poly, stft
 
 from .constant_meter import _pulse_evidence
@@ -331,6 +331,7 @@ def resolve_local_half_time(data: dict, audio_path: Path, activations: dict | No
         if phase_anchors:
             adjusted = {**adjusted, "beats": beats, "downbeats": heads,
                         "localTempoPhaseAnchors": phase_anchors}
+        adjusted = _track_promoted_pulse(adjusted, audio_path, activations, fps)
         if adjusted is not data:
             for key in ("sections", "automaticSections"):
                 if key in data:
@@ -443,6 +444,115 @@ def resolve_local_half_time(data: dict, audio_path: Path, activations: dict | No
         if key in data:
             adjusted[key] = bars_from_sections(data[key], new_heads)
     return adjusted
+
+
+def _decode_pulse(times: np.ndarray, period: np.ndarray, onset: np.ndarray) -> np.ndarray:
+    """Find the best beat sequence between two anchors, including its count."""
+    scores = np.full(len(times), -np.inf)
+    scores[0] = 0
+    previous = np.zeros(len(times), dtype=int)
+    step = times[1] - times[0]
+    for right in range(1, len(times)):
+        expected = period[right]
+        left = max(0, right - round(1.28 * expected / step))
+        stop = right - round(.72 * expected / step) + 1
+        if stop <= left:
+            continue
+        gaps = (times[right] - times[left:stop]) / expected
+        choices = scores[left:stop] - 30 * np.log(gaps) ** 2
+        best = int(np.argmax(choices))
+        scores[right] = choices[best] + onset[right]
+        previous[right] = left + best
+    if not np.isfinite(scores[-1]):
+        return np.empty(0)
+    path = [len(times) - 1]
+    while path[-1]:
+        path.append(previous[path[-1]])
+    return times[path[::-1]]
+
+
+def _track_promoted_pulse(data: dict, audio_path: Path, activations: dict, fps: float) -> dict:
+    """Decode timing from audio after deciding the metre's faster pulse level."""
+    beats = np.asarray(data["beats"])
+    heads = np.asarray(data["downbeats"])
+    head_indexes = np.searchsorted(beats, heads)
+    model_times = np.arange(len(activations["beat"])) / fps
+    repairs = []
+    with sf.SoundFile(audio_path) as audio:
+        for span in data["localTempoOctaveResolution"]:
+            left, right = np.searchsorted(beats, [span["start"], span["end"]])
+            if right - left < 8 or right >= len(beats):
+                continue
+            current = beats[left:right + 1]
+            # Reflect the available gaps so an anomalous terminal gap is not
+            # repeated in the window and mistaken for an established tempo.
+            periods = median_filter(np.diff(current), size=9)
+            local_periods = np.r_[periods[0], periods]
+            times, bands = _accent_features(audio, current[0] - periods[0], current[-1] + periods[-1])
+            if len(times) < 2:
+                continue
+            hop = times[1] - times[0]
+            # Compare against the local mix in each band, so one loud instrument
+            # or a mastering-level change cannot set the entire pulse.
+            scale = percentile_filter(bands, 90, size=(1, 2 * round(2 * np.median(periods) / hop) + 1))
+            evidence = maximum_filter1d(np.minimum(bands / np.maximum(scale, 1e-6), 2),
+                                        size=2 * round(.015 / hop) + 1, axis=1)
+            mean_onset = evidence.mean(axis=0)
+            indexes = head_indexes[(head_indexes >= left) & (head_indexes <= right)] - left
+            head_prob = maximum_filter1d(activations["downbeat"], size=2 * round(.02 * fps) + 1)
+            confidence = np.interp(current[indexes], model_times, head_prob)
+            audible = np.max([np.interp(current[indexes], times, band) for band in evidence], axis=0)
+            anchors = indexes[(confidence >= .15) & (audible >= 1)]
+            boundaries = np.unique(np.r_[0, anchors, len(current) - 1])
+            for first, last in zip(boundaries[:-1], boundaries[1:]):
+                # Start at independent bar evidence. When the detector has
+                # another such anchor, the decoded count must reach that bar.
+                meter_steps = np.diff(indexes[(indexes >= first) & (indexes <= last)])
+                if first not in anchors or last - first < 8 or not len(meter_steps):
+                    continue
+                meter = int(meter_steps[0])
+                if not np.all(meter_steps == meter):
+                    continue
+                start, end = current[[first, last]]
+                grid = np.linspace(start, end, max(2, round((end - start) / hop) + 1))
+                audio_score = np.interp(grid, times, mean_onset)
+                model_score = np.interp(grid, model_times, activations["beat"])
+                # Subtract the expected gain of a beat node before comparing
+                # paths of different lengths. Otherwise more nodes win by default.
+                pulse_score = audio_score + .3 * model_score - .85
+                decoded = _decode_pulse(grid, np.interp(grid, current, local_periods), pulse_score)
+                if len(decoded) < 2:
+                    continue
+                # Preserve the metrical phase at the handoff to the next
+                # anchor or tempo region. A terminal passage has no handoff.
+                terminal = end == beats[-1]
+                if not terminal and (len(decoded) - 1 - (last - first)) % meter:
+                    continue
+                prior = current[first:last + 1]
+                following = np.clip(np.searchsorted(decoded, prior), 1, len(decoded) - 1)
+                before, after = decoded[following - 1], decoded[following]
+                nearest = np.where(prior - before <= after - prior, before, after)
+                moved = abs(prior - nearest) >= .24 * local_periods[first:last + 1]
+                gained = np.interp(nearest, grid, audio_score) - np.interp(prior, grid, audio_score)
+                # Require repeated, independently stronger sound evidence.
+                # The search can find minor onset jitter even in correct data.
+                if (np.count_nonzero(moved) < 2 * meter
+                        or np.median(gained[moved]) < .2):
+                    continue
+                repairs.append((float(start), float(end), decoded, meter))
+    if not repairs:
+        return data
+    applied = []
+    for start, end, decoded, meter in repairs:
+        rebuilt = np.round(decoded[:-1], 3)
+        beats = np.r_[beats[beats < start], rebuilt, beats[beats >= end]]
+        tail = heads[heads >= end]
+        if end == beats[-1]:
+            tail = [end] if (len(decoded) - 1) % meter == 0 else []
+        heads = np.r_[heads[heads < start], rebuilt[::meter], tail]
+        applied.append({"start": start, "end": end})
+    return {**data, "beats": beats.tolist(), "downbeats": heads.tolist(),
+            "total_bars": len(heads), "audioPulseTracking": applied}
 
 
 def _restore_interrupted_fast_pulse(data: dict, audio_path: Path, activations: dict, fps: float) -> dict:
