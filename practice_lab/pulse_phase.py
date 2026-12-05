@@ -57,6 +57,8 @@ def resolve_subdivision_phase(data: dict, stems: Path) -> dict:
     repairs = []
     for span in spans:
         bars = positions[(heads >= span["start"]) & (heads <= span["end"])]
+        if len(bars) < 5:
+            continue
         votes = np.full((max(0, len(bars) - 1), len(stem_onsets)), -np.inf)
         for index, (left, right) in enumerate(zip(bars, bars[1:])):
             current = beats[left:right]
@@ -74,10 +76,22 @@ def resolve_subdivision_phase(data: dict, stems: Path) -> dict:
                 on = np.minimum(np.interp(current, times, strength) / scale, 2)
                 off = np.minimum(np.interp(alternative, times, strength) / scale, 2)
                 votes[index, column] = float(np.mean(off - on))
-        for first, last in _agreed_spans(votes):
-            left, right = bars[[first, last]]
-            refined[left:right] = np.round((beats[left:right] + beats[left + 1:right + 1]) / 2, 3)
-            repairs.append({"start": float(beats[left]), "end": float(beats[right])})
+        boundaries = {0, len(bars) - 1}
+        for section in data.get("sections", [])[1:]:
+            start = float(section["start_time"])
+            nearest = int(np.argmin(abs(beats[bars] - start)))
+            position = bars[nearest]
+            if 0 < nearest < len(bars) - 1 and abs(beats[position] - start) <= .15 * (
+                    beats[position + 1] - beats[position]):
+                boundaries.add(nearest)
+        cuts = sorted(boundaries)
+        # A phrase can begin on a different rhythmic pattern. When two
+        # detectors agree on a boundary, evaluate each side independently.
+        for a, b in zip(cuts, cuts[1:]):
+            for first, last in _agreed_spans(votes[a:b]):
+                left, right = bars[[a + first, a + last]]
+                refined[left:right] = np.round((beats[left:right] + beats[left + 1:right + 1]) / 2, 3)
+                repairs.append({"start": float(beats[left]), "end": float(beats[right])})
     if not repairs:
         return data
     changed_heads = refined[positions].tolist()
