@@ -582,6 +582,52 @@ def test_extends_constant_clock_through_held_fading_outro(tmp_path):
     assert refine_timing_from_audio(result, audio) == result
 
 
+@pytest.mark.parametrize('meter', [3, 4])
+def test_extends_locally_measured_beats_through_final_fill(tmp_path, meter):
+    period = .44
+    measured = np.r_[.3 + np.arange(42) * .52, 21.9 + np.arange(20) * period]
+    beats = np.round(measured, 3).tolist()
+    anchor = beats[-1]
+    fill = anchor + period * np.array([.55, 1.01, 1.41, 2, 2.43, 2.92,
+                                       4.6, 5.03, 5.47, 5.91, 6.37, 6.79])
+    data = dict(bpm=123, beats=beats, downbeats=beats[::meter], tempoMode='variable',
+                duration=fill[-1] + 7 * period)
+    audio = tmp_path / 'final-fill.wav'
+    write_attacks(audio, np.r_[measured, fill], data['duration'])
+    samples, rate = sf.read(audio)
+    start = round((anchor - 8 * period) * rate)
+    end = round(fill[-1] * rate)
+    samples[start:end] += .18 * np.sin(2 * np.pi * 216 * np.arange(end - start) / rate)
+    decay = np.arange(len(samples) - end) / rate
+    samples[end:] += .015 * np.sin(2 * np.pi * 213 * decay) * np.exp(-decay)
+    sf.write(audio, samples, rate, subtype='FLOAT')
+
+    result = refine_timing_from_audio(data, audio)
+    assert result['beats'][:len(beats)] == beats
+    assert len(result['beats']) == len(beats) + 7
+    assert result['beats'][-1] == pytest.approx(fill[-1], abs=.012)
+    assert result['downbeats'] == result['beats'][::meter]
+    assert result['audioTimingRepair']['outro']['method'] == 'continuing_final_fill'
+    assert refine_timing_from_audio(result, audio) == result
+
+
+def test_does_not_extend_final_fill_through_an_unrelated_fast_clock(tmp_path):
+    period = .44
+    beats = np.round(np.r_[.3 + np.arange(42) * .52, 21.9 + np.arange(20) * period], 3).tolist()
+    attacks = beats[-1] + (.23 + np.arange(18) * .55) * period
+    data = dict(bpm=123, beats=beats, downbeats=beats[::4], tempoMode='variable',
+                duration=attacks[-1] + 2 * period)
+    audio = tmp_path / 'new-clock.wav'
+    write_attacks(audio, np.r_[beats, attacks], data['duration'])
+    samples, rate = sf.read(audio)
+    start = round((beats[-1] - 8 * period) * rate)
+    end = round(attacks[-1] * rate)
+    samples[start:end] += .18 * np.sin(2 * np.pi * 216 * np.arange(end - start) / rate)
+    sf.write(audio, samples, rate, subtype='FLOAT')
+
+    assert refine_timing_from_audio(data, audio) is data
+
+
 @pytest.mark.parametrize('period,offset', [(.33, .19), (.51, 1.13)])
 def test_continuous_loud_outro_with_conflicting_attacks_is_not_extrapolated(tmp_path, period, offset):
     actual = offset + np.arange(320) * period

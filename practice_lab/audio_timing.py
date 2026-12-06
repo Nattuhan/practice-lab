@@ -546,6 +546,87 @@ def _missing_outro(audio: sf.SoundFile, data: dict) -> dict | None:
             "intervals": intervals, "downbeatOffset": downbeat_offset}
 
 
+def _missing_fill_outro(audio: sf.SoundFile, data: dict) -> dict | None:
+    """Continue a locally stable pulse through a dense, undetected final fill."""
+    beats = np.asarray(data.get("beats") or [], dtype=float)
+    downbeats = np.asarray(data.get("downbeats") or [], dtype=float)
+    if len(beats) < 17 or len(downbeats) < 4:
+        return None
+    recent = beats[-17:]
+    anchor = float(recent[-1])
+    steps = np.arange(-16, 1)
+    period, _ = np.polyfit(steps, recent, 1)
+    if (period <= 0 or np.any(np.diff(recent) <= 0)
+            or np.max(abs(recent - (anchor + steps * period))) > .12 * period):
+        return None
+    heads = np.argmin(abs(downbeats[-4:, None] - beats[None, :]), axis=1)
+    meter = int(heads[-1] - heads[-2])
+    offset = len(beats) - 1 - int(heads[-1])
+    if (meter < 2 or not 0 <= offset < meter or np.any(np.diff(heads) != meter)
+            or np.any(abs(beats[heads] - downbeats[-4:]) > .12 * period)):
+        return None
+
+    # Measure the first sustained drop relative to the music immediately before
+    # the fill. The rest of the WAV can include resonance or unrelated audio.
+    rate = audio.samplerate
+    duration = min(float(data.get("duration") or audio.frames / rate), audio.frames / rate)
+    limit = min(duration, anchor + 32 * period)
+    frame = max(1, round(rate * period / 8))
+    anchor_frame = round(anchor * rate)
+    first = anchor_frame - 64 * frame
+    if first < 0 or limit - anchor < 2 * period:
+        return None
+    audio.seek(first)
+    samples = audio.read(round(limit * rate) - first, always_2d=True, dtype="float32")
+    count = len(samples) // frame
+    rms = np.sqrt(np.mean(samples[:count * frame].reshape(count, frame, -1) ** 2,
+                          axis=(1, 2)))
+    threshold = max(1e-4, float(np.percentile(rms[:64], 75)) * .25)
+    tail = rms[64:]
+    quiet = np.ones(8, dtype=int)
+    quiet_runs = np.flatnonzero(np.convolve(tail <= threshold, quiet, mode="valid") == len(quiet))
+    if len(quiet_runs):
+        edge = (anchor_frame + quiet_runs[0] * frame) / rate
+    elif limit == duration:
+        edge = duration
+    else:
+        return None
+    if edge - anchor < 2 * period:
+        return None
+
+    strikes = np.asarray([time for time, _ in _attacks(
+        audio, max(0, anchor - .12 * period), min(duration, edge + .25 * period), .12, period)
+        if anchor + .15 * period < time <= edge])
+    if len(strikes) < 4 or strikes[0] - anchor > period:
+        return None
+    gaps = np.diff(strikes)
+    if np.max(gaps) > 2 * period or np.mean(gaps < .75 * period) < .75:
+        return None
+    # A regular fast pulse at an unrelated phase is evidence for a new clock,
+    # whereas the spacing between hits in a drum fill can vary substantially.
+    for subdivision in (2, 3):
+        positions = (strikes - anchor) * subdivision / period
+        if np.mean(abs(positions - np.rint(positions)) < .24) >= .75:
+            break
+    else:
+        if np.mean(abs(gaps - np.median(gaps)) < .08 * period) >= .8:
+            return None
+
+    # Inspect the final hits at finer resolution than the fill's main pulse.
+    # Fit only the missing intervals between the measured beat and final hit.
+    final_hits = [time for time, _ in _attacks(
+        audio, max(anchor, edge - 1.6 * period), min(duration, edge + .22 * period), .35, period / 3)
+        if edge - period <= time <= edge and time >= strikes[-1] - .12 * period]
+    if not final_hits:
+        return None
+    end = final_hits[-1]
+    intervals = round((end - anchor) / period)
+    if intervals < 2 or abs((end - anchor) / intervals - period) > .12 * period:
+        return None
+    return {"start": anchor, "end": end, "intervals": intervals, "downbeatOffset": offset,
+            "meter": meter, "method": "continuing_final_fill"}
+
+
 def _apply_verified_grid(data: dict, correction: dict) -> dict:
     beats = list(data["beats"])
     downbeats = list(data.get("downbeats") or [])
@@ -592,7 +673,8 @@ def _apply_verified_grid(data: dict, correction: dict) -> dict:
         grid = [round(anchor + (end - anchor) * i / count, 3) for i in range(count + 1)]
         beats = sorted([b for b in beats if b < anchor] + grid)
         offset = int(outro["downbeatOffset"])
-        heads = [beat for index, beat in enumerate(grid) if (offset + index) % 4 == 0]
+        meter = outro.get("meter", 4)
+        heads = [beat for index, beat in enumerate(grid) if (offset + index) % meter == 0]
         downbeats = sorted([b for b in downbeats if b < anchor] + heads)
     adjusted = {**data, "beats": beats, "downbeats": downbeats, "total_bars": len(downbeats)}
     for key in ("sections", "automaticSections"):
@@ -948,6 +1030,8 @@ def refine_timing_from_audio(data: dict, audio_path: Path) -> dict:
         if intro is None and data.get("tempoMode") == "variable":
             intro = _missing_sparse_bass_intro(audio, audio_path, data)
         outro = _missing_outro(audio, data)
+        if outro is None and data.get("tempoMode") == "variable":
+            outro = _missing_fill_outro(audio, data)
         spans = list(dominant_spans)
         for start, end, period in _candidate_spans(data):
             spans.extend(_audio_supported_spans(audio, start, end, period))
