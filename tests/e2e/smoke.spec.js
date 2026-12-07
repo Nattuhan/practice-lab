@@ -20,10 +20,6 @@ const installDesktopSettingsMock = page => page.addInitScript(() => {
 });
 
 test.beforeEach(async ({ page }) => {
-  await page.route("**/cloud/status", route => route.fulfill({
-    contentType: "application/json",
-    body: JSON.stringify({ configured: true, bucket: "e2e-bucket" }),
-  }));
   await page.route("**/results/manifest.json", route => route.fulfill({
     contentType: "application/json",
     body: JSON.stringify([baselineSession]),
@@ -101,7 +97,7 @@ test("主要画面をネットワークCDNなしで開ける", async ({ page }) 
 test("BPM操作を簡素化し、保存済みの速い再生速度も等速へ戻す", async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem("practice_lab_v1", JSON.stringify({ playbackRate: 1.25, "clickOffsetHalfBeat:e2e-baseline": true })));
   await page.goto("/");
-  await expect(page.locator("#btn-bpm-save, #btn-click-offset")).toHaveCount(0);
+  await expect(page.locator("#btn-bpm-half, #btn-bpm-double, #btn-bpm-reset, #btn-cloud-sync")).toHaveCount(0);
   await expect(page.locator("#playback-rate")).toHaveAttribute("max", "1");
   await expect(page.locator("#playback-rate")).toHaveValue("1");
   await expect(page.locator("#playback-rate-val")).toHaveText("1.00x");
@@ -231,9 +227,7 @@ test("PCの動画全画面でも練習情報と操作を見渡せる", async ({ 
   await page.goto("/");
   await expect(page.locator(".kbd-hint")).toHaveCount(0);
   await expect(page.locator("#meta-bars")).toBeVisible();
-  await expect(page.locator("#btn-bpm-half")).toHaveText("½");
-  await expect(page.locator("#btn-bpm-double")).toHaveText("×2");
-  await expect(page.locator("#btn-bpm-reset")).toHaveAccessibleName("解析時のBPMに戻す");
+  await expect(page.locator("#btn-bpm-half, #btn-bpm-double, #btn-bpm-reset")).toHaveCount(0);
   const normalRows = await page.locator(".practice-controls > .transport-bar, .practice-controls > .vol-bar").evaluateAll(rows =>
     rows.map(row => row.getBoundingClientRect().top),
   );
@@ -317,7 +311,7 @@ test("スマホ縦横で主要画面と設定全項目が画面内に収まる",
     const settings = page.locator("#settings-dialog");
     await assertFitsViewport(settings);
     await expect(settings.locator("#settings-save")).toBeVisible();
-    for (const section of ["general", "analysis", "features", "cloud", "storage", "history", "updates", "about"]) {
+    for (const section of ["general", "playback", "analysis", "features", "storage", "history", "updates", "about"]) {
       await settings.locator(`[data-settings-section="${section}"]`).click();
       const panel = settings.locator(`[data-settings-panel="${section}"]`);
       await expect(panel).toBeVisible();
@@ -347,27 +341,15 @@ test("スマホ縦横で主要画面と設定全項目が画面内に収まる",
   }
 });
 
-test("端末間同期ラベルをボタン中央に配置する", async ({ page }) => {
+test("曲が0件の初回起動ではウェルカム画面を表示する", async ({ page }) => {
+  await page.route("**/results/manifest.json", route => route.fulfill({
+    contentType: "application/json",
+    body: "[]",
+  }));
   await page.goto("/");
-  await expect(page.locator("#btn-cloud-sync")).toBeVisible();
-  await expect(page.locator("#btn-cloud-sync")).toContainText("端末間同期");
-  await expect(page.locator("#btn-cloud-sync .topbar-sync-content svg")).toBeVisible();
-  const centers = await page.locator("#btn-cloud-sync").evaluate(button => {
-    const content = button.querySelector(".topbar-sync-content");
-    const icon = content.querySelector("svg");
-    const buttonBox = button.getBoundingClientRect();
-    const contentBox = content.getBoundingClientRect();
-    const iconBox = icon.getBoundingClientRect();
-    return {
-      button: buttonBox.left + buttonBox.width / 2,
-      content: contentBox.left + contentBox.width / 2,
-      iconWidth: iconBox.width,
-      iconVisible: getComputedStyle(icon).display !== "none" && getComputedStyle(icon).opacity === "1",
-    };
-  });
-  expect(Math.abs(centers.button - centers.content)).toBeLessThanOrEqual(1);
-  expect(centers.iconWidth).toBeGreaterThanOrEqual(13);
-  expect(centers.iconVisible).toBe(true);
+  await expect(page.locator("#empty-welcome")).toBeVisible();
+  await expect(page.locator("#btn-welcome-add")).toBeVisible();
+  await expect(page.locator("#btn-cloud-sync")).toHaveCount(0);
 });
 
 test("曲構成と楽譜抽出を切り替えられる", async ({ page }) => {
@@ -463,50 +445,6 @@ test("古い処理履歴にもライブラリから曲名を補完する", async
   const dialog = page.locator("#settings-dialog");
   await dialog.getByRole("button", { name: "処理履歴", exact: true }).click();
   await expect(dialog.getByText("パート分離 · E2E Baseline", { exact: true })).toBeVisible();
-});
-
-test("R2静的閲覧版では処理履歴を表示しない", async ({ page }) => {
-  await page.addInitScript(() => {
-    window.PRACTICE_LAB_CONFIG = { mode: "static", libraryBaseUrl: "results" };
-  });
-  let historyRequested = false;
-  await page.route("**/jobs/history", route => {
-    historyRequested = true;
-    return route.abort();
-  });
-
-  await page.goto("/");
-  await expect(page.getByRole("button", { name: "処理履歴", exact: true })).toBeHidden();
-  expect(historyRequested).toBe(false);
-});
-
-test("スマホのR2閲覧版は初回に曲一覧を開き、パート音源を遅延読み込みする", async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.addInitScript(() => {
-    window.PRACTICE_LAB_CONFIG = { mode: "static", libraryBaseUrl: "results" };
-  });
-  await page.route("**/results/e2e-baseline/session.json", route => route.fulfill({
-    contentType: "application/json",
-    body: JSON.stringify(baselineResult),
-  }));
-  await page.route("**/results/e2e-baseline/audio.mp3", route => route.fulfill({
-    contentType: "audio/wav",
-    body: silentWav(),
-  }));
-  const stemRequests = [];
-  page.on("request", request => {
-    if (request.url().includes("/stems/e2e-baseline/")) stemRequests.push(request.url());
-  });
-
-  await page.goto("/");
-  await expect(page.locator("body")).toHaveClass(/sidebar-open/);
-  await expect(page.getByRole("button", { name: "曲を選ぶ" })).toBeVisible();
-  await expect(page.getByText("E2E Baseline", { exact: true })).toBeVisible();
-
-  await page.getByText("E2E Baseline", { exact: true }).click();
-  await expect(page.locator("body")).not.toHaveClass(/sidebar-open/);
-  await expect(page.locator("#stem-status")).toContainText("軽量再生");
-  expect(stemRequests).toEqual([]);
 });
 
 test("再生中にループ端を連続ドラッグしても音源を多重化せず独立クリックを予約しない", async ({ page }) => {
@@ -991,7 +929,7 @@ test("容量を確認して再生成可能なキャッシュだけを整理で�
   await expect(page.locator("#storage-total")).toContainText("1.00 KB削除");
 });
 
-test("デスクトップ設定で利用者ごとのクラウド連携を編集できる", async ({ page }) => {
+test("デスクトップ設定を開いて一般設定を確認できる", async ({ page }) => {
   await page.setViewportSize({ width: 1060, height: 768 });
   await page.addInitScript(() => {
     window.practiceLabDesktop = {
@@ -1022,71 +960,10 @@ test("デスクトップ設定で利用者ごとのクラウド連携を編集�
   expect(viewport).not.toBeNull();
   expect(Math.abs(settingsBox.x + settingsBox.width / 2 - viewport.width / 2)).toBeLessThanOrEqual(1);
   expect(Math.abs(settingsBox.y + settingsBox.height / 2 - viewport.height / 2)).toBeLessThanOrEqual(1);
-  await settings.getByRole("button", { name: "クラウド連携" }).click();
-  await expect(settings.getByText("自分のCloudflare R2と連携")).toBeVisible();
-  const sections = settings.locator(".settings-sections");
-  await expect.poll(() => sections.evaluate(element => element.scrollHeight > element.clientHeight)).toBe(true);
-  await sections.hover();
-  await page.mouse.wheel(0, 600);
-  await expect.poll(() => sections.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+  await settings.getByRole("button", { name: "一般" }).click();
+  await expect(settings.locator("#settings-click-sound")).toBeVisible();
+  await expect(settings.locator("[data-settings-section=\"cloud\"]")).toHaveCount(0);
   await expect(settings.locator("#settings-save")).toBeVisible();
-  await settings.getByRole("checkbox", { name: /クラウド連携を有効/ }).check();
-  await expect(settings.getByLabel("R2 バケット名")).toBeEnabled();
-  await expect(settings.getByRole("button", { name: "接続ファイルを書き出す" })).toBeDisabled();
-  await expect(settings.getByRole("button", { name: "接続ファイルを読み込む" })).toBeEnabled();
-});
-
-test("暗号化接続ファイルを書き出して別端末の設定を読み込める", async ({ page }) => {
-  await page.addInitScript(() => {
-    window.__importedCloudConnection = null;
-    window.practiceLabDesktop = {
-      getSettings: async () => ({
-        autoUpdate: true,
-        dataPath: "C:\\Users\\tester\\AppData\\Local\\PracticeLab",
-        version: "1.0.0",
-        cloud: { enabled: true, bucket: "practice-lab", prefix: "sessions", hasSecret: true },
-      }),
-      exportCloudConnection: async () => ({
-        canceled: false,
-        fileName: "PracticeLab-connection.practicelab-link",
-        code: "0123-4567-89AB-CDEF-0123-4567-89AB-CDEF",
-      }),
-      chooseCloudConnection: async () => ({
-        canceled: false,
-        selectionId: "selection-1",
-        fileName: "PracticeLab-connection.practicelab-link",
-      }),
-      importCloudConnection: async payload => {
-        window.__importedCloudConnection = structuredClone(payload);
-        return { autoUpdate: true, cloud: { enabled: true, hasSecret: true } };
-      },
-      saveSettings: async settings => settings,
-      openDataFolder: async () => "",
-      checkForUpdates: async () => true,
-      onUpdateStatus: () => () => {},
-      onCommand: () => () => {},
-    };
-  });
-  await page.goto("/");
-  await page.locator("#btn-top-settings").click();
-  const settings = page.locator("#settings-dialog");
-  await settings.getByRole("button", { name: "クラウド連携" }).click();
-
-  await settings.getByRole("button", { name: "接続ファイルを書き出す" }).click();
-  const reveal = page.getByRole("dialog", { name: "接続ファイルを保存しました" });
-  await expect(reveal.locator("input")).toHaveValue("0123-4567-89AB-CDEF-0123-4567-89AB-CDEF");
-  await expect(reveal.locator("input")).toHaveAttribute("readonly", "");
-  await reveal.locator("#app-dialog-confirm").click();
-
-  await settings.getByRole("button", { name: "接続ファイルを読み込む" }).click();
-  const importDialog = page.getByRole("dialog", { name: "接続ファイルを読み込む" });
-  await expect(importDialog.locator("input")).toHaveAttribute("type", "password");
-  await importDialog.locator("input").fill("0123-4567-89AB-CDEF-0123-4567-89AB-CDEF");
-  await importDialog.getByRole("button", { name: "読み込む" }).click();
-  await expect.poll(() => page.evaluate(() => window.__importedCloudConnection)).toEqual({
-    selectionId: "selection-1",
-    code: "0123-4567-89AB-CDEF-0123-4567-89AB-CDEF",
-  });
 });
 
 test("デスクトップの再生設定を固定保存先から復元して変更を保存する", async ({ page }) => {

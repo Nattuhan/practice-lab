@@ -46,9 +46,6 @@
     "files": [
       "desktop/main.cjs",
       "desktop/preload.cjs",
-      "desktop/cloud-connection-transfer.cjs",
-      "desktop/desktop-secrets.cjs",
-      "desktop/legacy-cloud-settings.cjs",
       "desktop/player-settings.cjs",
       "desktop/audio-output.cjs",
       "desktop/playback-diagnostics.cjs",

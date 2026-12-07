@@ -28,12 +28,37 @@ def extract_video_id(url: str) -> str | None:
     try:
         parsed = urlparse(url)
         if parsed.hostname == "youtu.be":
-            return parsed.path.lstrip("/").split("?")[0] or None
+            segment = parsed.path.lstrip("/").split("/")[0].split("?")[0]
+            return segment or None
         if parsed.hostname in ("www.youtube.com", "youtube.com", "m.youtube.com", "music.youtube.com"):
-            return parse_qs(parsed.query).get("v", [None])[0]
+            query_id = parse_qs(parsed.query).get("v", [None])[0]
+            if query_id:
+                return query_id
+            parts = [part for part in parsed.path.split("/") if part]
+            if len(parts) >= 2 and parts[0] in ("shorts", "live", "embed"):
+                return parts[1] or None
     except ValueError:
         return None
     return None
+
+
+def get_video_metadata(url: str, fallback: str = "Unknown") -> tuple[str, str | None]:
+    """Fetch title and thumbnail URL in a single yt-dlp invocation."""
+    try:
+        result = run_yt_dlp(
+            "--print", "title", "--print", "thumbnail",
+            "--no-playlist", "--js-runtimes", yt_dlp_js_runtime(), url,
+            capture_output=True, text=True, timeout=10, ipv4_retry_timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return fallback, None
+    if result.returncode != 0:
+        return fallback, None
+    lines = [line.strip() for line in result.stdout.splitlines()]
+    title = (lines[0] if lines and lines[0] and lines[0] != "NA" else "") or fallback
+    raw_thumb = lines[1] if len(lines) >= 2 else ""
+    thumbnail = raw_thumb if raw_thumb.startswith("https://") else None
+    return title, thumbnail
 
 
 def get_thumbnail_url(url: str) -> str | None:

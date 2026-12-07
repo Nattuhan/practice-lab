@@ -21,7 +21,7 @@ def generation(tmp_path, monkeypatch):
         (published / f"{stem}.mp3").write_bytes(f"old-{stem}".encode())
     monkeypatch.setattr(services, "run_stem_splitter", Mock(return_value=tmp_path / "new-wav"))
     monkeypatch.setattr(services, "measure_stem_gain", Mock(return_value=0))
-    for name in ["raise_if_job_canceled", "set_job_status", "save_json", "update_manifest", "export_static_assets", "publish_session_to_cloud"]:
+    for name in ["raise_if_job_canceled", "set_job_status", "save_json", "update_manifest", "export_static_assets"]:
         monkeypatch.setattr(services, name, Mock())
     monkeypatch.setattr(services, "convert_stem_wav_to_mp3", lambda source, dest, **kw: dest.write_bytes(f"new-{source.stem}".encode()))
     return published

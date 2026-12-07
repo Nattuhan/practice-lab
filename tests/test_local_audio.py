@@ -113,7 +113,6 @@ class LocalAudioServiceTests(unittest.TestCase):
                 patch.object(services, "run_analyzer", return_value=analysis),
                 patch.object(services, "update_manifest"),
                 patch.object(services, "export_static_assets"),
-                patch.object(services, "publish_session_to_cloud") as publish,
                 patch.object(services, "set_job_status"),
             ):
                 result = services.analyze_local_audio(
@@ -128,8 +127,6 @@ class LocalAudioServiceTests(unittest.TestCase):
             self.assertEqual(result["title"], "Demo Song")
             self.assertFalse(source.exists())
             self.assertTrue((paths["DATA_RESULTS_DIR"] / "local-test123.json").exists())
-            publish.assert_called_once()
-            self.assertIsNone(publish.call_args.args[-1])
 
 
 if __name__ == "__main__":

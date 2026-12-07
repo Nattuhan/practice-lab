@@ -18,21 +18,6 @@ class AnalyzeRequest(TempoAnalysisRequest):
     endSec: float | None = Field(default=None, ge=0)
 
 
-class DesktopCloudConfigRequest(BaseModel):
-    enabled: bool = False
-    bucket: str = ""
-    accountId: str = ""
-    endpointUrl: str = ""
-    publicBaseUrl: str = ""
-    prefix: str = "sessions"
-    accessKeyId: str = ""
-    secretAccessKey: str = ""
-
-
-class ApplyBpmCorrectionRequest(BaseModel):
-    factor: float
-
-
 class RenameSessionRequest(BaseModel):
     title: str
 
@@ -53,7 +38,7 @@ class SaveSectionsRequest(BaseModel):
 
 
 class StorageCleanupRequest(BaseModel):
-    categories: list[Literal["work", "logs", "model-cache"]] = Field(min_length=1, max_length=3)
+    categories: list[Literal["work", "logs", "model-cache", "duplicate-video", "orphaned-public"]] = Field(min_length=1, max_length=5)
 
 
 class DeleteSessionsRequest(BaseModel):

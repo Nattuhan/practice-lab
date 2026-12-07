@@ -3,7 +3,7 @@ import { beatCounts, completeOpeningClickBar, normalizeVoicePitch } from './coun
 import { audibleOpeningStart } from './opening-audio.js';
 import { RegionsPlugin, WaveSurfer, renderIcons } from "./vendor.js";
 import { createAppDialog } from "./app-dialog.js";
-import { filterLibraryItems, shouldUseStaticLibrary, sortLibraryItems } from "./library.js";
+import { filterLibraryItems, sortLibraryItems } from "./library.js";
 import { clampCustomLoopRange, moveCustomLoopRange, shouldRestartLoop } from "./loop-playback.js";
 import { mutateSectionDraft, normalizeSectionDraft, sectionBoundaryTimes, nearestSectionBoundary } from "./section-editor.js";
 import { formatBytes } from "./storage.js";
@@ -21,22 +21,17 @@ import { tempoAtTime, tempoRange, meterAtTime } from "./tempo-display.js";
 const lucide = { createIcons: renderIcons };
 
 const COLORS = {
-  intro: "#94a3b8",
-  verse: "#60a5fa",
-  "pre-chorus": "#a78bfa",
-  chorus: "#f97316",
-  bridge: "#34d399",
-  outro: "#94a3b8",
+  intro: "#7a7a7a",
+  verse: "#5c94c8",
+  "pre-chorus": "#9a86c8",
+  chorus: "#29d3b8",
+  bridge: "#d4a459",
+  outro: "#7a7a7a",
 };
 
 const LEGACY_SETTINGS_KEY = "music_structure_v1";
 const SETTINGS_KEY = "practice_lab_v1";
 const SCORE_HISTORY_KEY = "practice_lab_score_history_v1";
-const APP_CONFIG = window.PRACTICE_LAB_CONFIG || {};
-const DEFAULT_LIBRARY_BASE_URL = "sessions";
-const LIBRARY_BASE_URL = (APP_CONFIG.libraryBaseUrl || DEFAULT_LIBRARY_BASE_URL).replace(/\/$/, "");
-const STATIC_MANIFEST_URL = APP_CONFIG.manifestUrl || (LIBRARY_BASE_URL ? `${LIBRARY_BASE_URL}/manifest.json` : "");
-const STATIC_FOLDERS_URL = APP_CONFIG.foldersUrl || (LIBRARY_BASE_URL ? `${LIBRARY_BASE_URL}/folders.json` : "");
 const VIDEO_ASSET_VERSION = "20260517-h264";
 const STEM_NAMES = ["vocals", "drums", "bass", "other"];
 const DEFAULT_STEM_MIX = { vocals: 100, drums: 100, bass: 100, other: 100 };
@@ -56,7 +51,6 @@ const SELECTORS = {
   queueCount: document.getElementById("queue-count"),
   queueClearInterrupted: document.getElementById("queue-clear-interrupted"),
   queueToggle: document.getElementById("queue-toggle"),
-  btnJobHistory: document.getElementById("btn-job-history"),
   jobHistoryRefresh: document.getElementById("job-history-refresh"),
   jobHistorySummary: document.getElementById("job-history-summary"),
   jobHistoryList: document.getElementById("job-history-list"),
@@ -98,18 +92,6 @@ const SELECTORS = {
   settingsFeatureScoreStatus: document.getElementById("settings-feature-score-status"),
   settingsFeatureScoreInstall: document.getElementById("settings-feature-score-install"),
   settingsFeatureScoreRemove: document.getElementById("settings-feature-score-remove"),
-  settingsCloudEnabled: document.getElementById("settings-cloud-enabled"),
-  settingsCloudFields: document.getElementById("settings-cloud-fields"),
-  settingsCloudAccount: document.getElementById("settings-cloud-account"),
-  settingsCloudBucket: document.getElementById("settings-cloud-bucket"),
-  settingsCloudAccessKey: document.getElementById("settings-cloud-access-key"),
-  settingsCloudSecret: document.getElementById("settings-cloud-secret"),
-  settingsCloudPublicUrl: document.getElementById("settings-cloud-public-url"),
-  settingsCloudPrefix: document.getElementById("settings-cloud-prefix"),
-  settingsCloudEndpoint: document.getElementById("settings-cloud-endpoint"),
-  settingsCloudState: document.getElementById("settings-cloud-state"),
-  settingsCloudExport: document.getElementById("settings-cloud-export"),
-  settingsCloudImport: document.getElementById("settings-cloud-import"),
   settingsStorageRefresh: document.getElementById("settings-storage-refresh"),
   settingsVersion: document.getElementById("settings-version"),
   settingsCheckUpdate: document.getElementById("settings-check-update"),
@@ -124,6 +106,9 @@ const SELECTORS = {
   analysisDialogDescription: document.getElementById("analysis-dialog-description"),
   analysisDialogClose: document.getElementById("analysis-dialog-close"),
   inputCard: document.getElementById("input-card"),
+  emptyWelcome: document.getElementById("empty-welcome"),
+  btnWelcomeAdd: document.getElementById("btn-welcome-add"),
+  btnWelcomeAudio: document.getElementById("btn-welcome-audio"),
   structureWorkspace: document.getElementById("structure-workspace"),
   playerCard: document.getElementById("player-card"),
   stemPanel: document.getElementById("stem-panel"),
@@ -174,12 +159,8 @@ const SELECTORS = {
   btnAutoNext: document.getElementById("btn-auto-next"),
   btnYouTube: document.getElementById("btn-yt"),
   btnScoreExtractor: document.getElementById("btn-score-extractor"),
-  btnCloudSync: document.getElementById("btn-cloud-sync"),
   btnLoop: document.getElementById("btn-loop"),
   btnMetro: document.getElementById("btn-metro"),
-  btnBpmHalf: document.getElementById("btn-bpm-half"),
-  btnBpmDouble: document.getElementById("btn-bpm-double"),
-  btnBpmReset: document.getElementById("btn-bpm-reset"),
   btnPlay: document.getElementById("btn-play"),
   btnRestart: document.getElementById("btn-restart"),
   sections: document.getElementById("sections"),
@@ -211,6 +192,7 @@ const SELECTORS = {
   timeTot: document.getElementById("time-tot"),
   waveform: document.getElementById("waveform"),
   waveformLoading: document.getElementById("waveform-loading"),
+  audioError: document.getElementById("audio-error"),
   volMusic: document.getElementById("vol-music"),
   volMusicVal: document.getElementById("vol-music-val"),
   volMetro: document.getElementById("vol-metro"),
@@ -319,13 +301,8 @@ const setScoreFeatureVisible = visible => {
 
 let ws = null;
 let hasServer = false;
-const isPublishedR2Viewer = shouldUseStaticLibrary({
-  mode: APP_CONFIG.mode,
-  hostname: window.location.hostname,
-});
-let staticLibraryMode = isPublishedR2Viewer;
-let cloudStatus = { configured: false, bucket: null, viewerUrl: null };
 let desktopSettings = null;
+let desktopSystemStatus = null;
 let currentData = null;
 let currentId = null;
 let analysisForce = false;
@@ -340,7 +317,6 @@ let selectedIdxs = new Set();
 let loopOn = false;
 let metroOn = false;
 let autoNextOn = false;
-let bpmFactor = 1;
 let playingIdx = -1;
 let audioAvailable = true;
 let audioReady = false;
@@ -501,15 +477,13 @@ const saveCfg = (key, value) => {
 
 window.addEventListener("beforeunload", flushDesktopCfg);
 
-const bpmCorrectionKey = id => `bpmFactor:${id}`;
 const foldersKey = "sidebarFolders";
 const folderCollapsedKey = "sidebarFolderCollapsed";
 const rootOrderKey = "sidebarRootOrder";
 const autoNextKey = "autoNext";
 const lastStructureSessionKey = "lastStructureSessionId";
-const getStoredBpmFactor = id => Number(cfg()[bpmCorrectionKey(id)] ?? 1) || 1;
 const getDisplayBpm = item => {
-  const value = Number(item?.bpm || 0) * getStoredBpmFactor(item?.id);
+  const value = Number(item?.bpm || 0);
   return Number.isInteger(value) ? String(value) : value.toFixed(1);
 };
 const localizeEstimatedKey = value => String(value || "")
@@ -547,7 +521,7 @@ const getFolders = () => {
 };
 
 const saveFoldersRemote = folders => {
-  if (!hasServer || staticLibraryMode) return;
+  if (!hasServer) return;
   fetch("/library/folders", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
@@ -584,7 +558,6 @@ const loadSharedFolders = async () => {
     saveCfg(folderCollapsedKey, Object.fromEntries(localFolders.map(folder => [folder.id, !!folder.collapsed])));
   }
   const urls = [];
-  if (staticLibraryMode) urls.push(STATIC_FOLDERS_URL);
   if (hasServer) urls.push("/library/folders");
   for (const url of urls) {
     try {
@@ -909,7 +882,7 @@ const markSessionOpened = id => {
   saveCfg("lastOpenedAt", Object.fromEntries(Object.entries(timestamps).filter(([key]) => ids.has(key))));
   currentSidebarItems = currentSidebarItems.map(item => item.id === id ? { ...item, lastOpenedAt: openedAt } : item);
   renderSidebar(currentSidebarItems);
-  if (hasServer && !staticLibraryMode) void saveLibraryMetadata(id, { opened: true }).catch(() => {});
+  if (hasServer) void saveLibraryMetadata(id, { opened: true }).catch(() => {});
 };
 
 const createSessionRow = (item, items, containerId = "root") => {
@@ -1002,9 +975,6 @@ const createSessionRow = (item, items, containerId = "root") => {
 const fmt = seconds =>
   `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
 
-const staticAssetUrl = (sessionId, filename) =>
-  LIBRARY_BASE_URL ? `${LIBRARY_BASE_URL}/${sessionId}/${filename}` : "";
-
 const versionedVideoUrl = url => {
   const separator = url.includes("?") ? "&" : "?";
   return `${url}${separator}v=${VIDEO_ASSET_VERSION}`;
@@ -1012,27 +982,16 @@ const versionedVideoUrl = url => {
 
 const sessionAssets = session => {
   const hasExplicitVideo = !!session?.assets && Object.prototype.hasOwnProperty.call(session.assets, "video");
-  if (!staticLibraryMode) {
-    const localStems = session?.assets?.stems
-      ? Object.fromEntries(STEM_NAMES.map(stem => [stem, `stems/${session.id}/${stem}.mp3`]))
-      : null;
-    return {
-      result: `results/${session.id}.json`,
-      audio: `audio/${session.id}.mp3`,
-      video: hasExplicitVideo && !session.assets.video
-        ? ""
-        : versionedVideoUrl(`video/${session.id}.mp4`),
-      stems: localStems,
-    };
-  }
-  const staticVideo = hasExplicitVideo
-    ? session.assets.video
-    : staticAssetUrl(session.id, "video.mp4");
+  const localStems = session?.assets?.stems
+    ? Object.fromEntries(STEM_NAMES.map(stem => [stem, `stems/${session.id}/${stem}.mp3`]))
+    : null;
   return {
-    result: session?.assets?.result || staticAssetUrl(session.id, "session.json"),
-    audio: session?.assets?.audio || staticAssetUrl(session.id, "audio.mp3"),
-    video: staticVideo ? versionedVideoUrl(staticVideo) : "",
-    stems: session?.assets?.stems || null,
+    result: `results/${session.id}.json`,
+    audio: `audio/${session.id}.mp3`,
+    video: hasExplicitVideo && !session.assets.video
+      ? ""
+      : versionedVideoUrl(`video/${session.id}.mp4`),
+    stems: localStems,
   };
 };
 
@@ -1489,12 +1448,13 @@ const startPresentationFrames = () => {
   };
   tick();
 };
-setInterval(() => {
-  if (document.visibilityState === "visible") void refreshAudioOutput();
-  updateSyncStatus();
-}, 2000);
 window.addEventListener("focus", () => void refreshAudioOutput());
 navigator.mediaDevices?.addEventListener("devicechange", () => void refreshAudioOutput());
+
+const updateEmptyWelcomeState = () => {
+  if (!SELECTORS.emptyWelcome) return;
+  SELECTORS.emptyWelcome.hidden = currentFeature === "score" || !!currentId || currentSidebarItems.length > 0;
+};
 
 const setVideoFullscreen = enabled => {
   if (enabled && (!videoAvailable || !SELECTORS.videoPlayer.src)) return;
@@ -1506,7 +1466,6 @@ const toggleVideoFullscreen = () => {
 };
 
 const setActiveTab = tab => {
-  if (staticLibraryMode && tab === "score") tab = "structure";
   const scoreActive = tab === "score";
   currentFeature = scoreActive ? "score" : "structure";
   if (scoreActive && ws?.isPlaying()) ws.pause();
@@ -1514,11 +1473,12 @@ const setActiveTab = tab => {
   SELECTORS.tabScore.classList.toggle("active", scoreActive);
   SELECTORS.structurePanel.hidden = scoreActive;
   SELECTORS.scorePanel.hidden = !scoreActive;
-  SELECTORS.sessionPanel.hidden = scoreActive || (sidebarItemsCount === 0 && !staticLibraryMode);
+  SELECTORS.sessionPanel.hidden = scoreActive || currentSidebarItems.length === 0;
   SELECTORS.scoreHistoryPanel.hidden = !scoreActive;
   SELECTORS.topbarSong.hidden = scoreActive || !currentId;
   SELECTORS.topbarActions.hidden = scoreActive || !currentId;
   SELECTORS.btnNewUrl.hidden = scoreActive || !hasServer;
+  updateEmptyWelcomeState();
 };
 
 const getScoreHistory = () => {
@@ -2023,7 +1983,7 @@ const sectionColorKey = label => {
   ];
   return aliases.find(([alias]) => normalized.includes(alias))?.[1];
 };
-const secColor = label => COLORS[sectionColorKey(label)] ?? "#94a3b8";
+const secColor = label => COLORS[sectionColorKey(label)] ?? "#7a7a7a";
 const localizeSectionLabel = label => {
   const raw = String(label || "");
   const normalized = raw.toLowerCase();
@@ -2162,29 +2122,7 @@ const getAdjustedBeats = () => {
   const beats = currentData?.beats ?? [];
   if (!beats.length) return [];
   const opening = { audibleStart: openingAudioStart, tempoMode: currentData?.tempoMode };
-  if (bpmFactor === 1) return completeOpeningClickBar(beats, currentData?.downbeats, opening);
-
-  let adjusted = [...beats];
-  let factor = bpmFactor;
-
-  while (factor > 1) {
-    const expanded = [];
-    for (let i = 0; i < adjusted.length; i += 1) {
-      const beat = adjusted[i];
-      expanded.push(beat);
-      const next = adjusted[i + 1];
-      if (next != null) expanded.push((beat + next) / 2);
-    }
-    adjusted = expanded;
-    factor /= 2;
-  }
-
-  while (factor < 1) {
-    adjusted = adjusted.filter((_, index) => index % 2 === 0);
-    factor *= 2;
-  }
-
-  return completeOpeningClickBar(adjusted, currentData?.downbeats, opening);
+  return completeOpeningClickBar(beats, currentData?.downbeats, opening);
 };
 
 const getLoopRange = () => {
@@ -2317,44 +2255,40 @@ const handleVideoClick = event => {
   }, 240);
 };
 
-const adjustBarValue = value => Math.max(1, Math.round(value * bpmFactor));
-const adjustBarRange = (startBar, endBar) => {
-  const start = Math.max(1, Math.round((startBar - 1) * bpmFactor) + 1);
-  const end = Math.max(start, Math.round(endBar * bpmFactor));
-  return { start, end, count: end - start + 1 };
-};
-
 const updateBpmReading = (time = ws?.getCurrentTime?.() || 0) => {
   if (!currentData) return;
-  const value = tempoAtTime(currentData, time) * bpmFactor;
+  const value = tempoAtTime(currentData, time);
   SELECTORS.metaBpm.textContent = Number.isInteger(value) ? String(value) : value.toFixed(1);
   const meter = meterAtTime(currentData, time);
-  SELECTORS.metaMeter.hidden = !meter || bpmFactor !== 1;
+  SELECTORS.metaMeter.hidden = !meter;
   SELECTORS.metaMeter.textContent = meter ? `${meter}拍子` : "";
 };
 
 const applyBpmDisplay = () => {
   if (!currentData) return;
   updateBpmReading();
-  const range = tempoRange(currentData)?.map(value => Math.round(value * bpmFactor));
+  const range = tempoRange(currentData)?.map(value => Math.round(value));
   SELECTORS.metaTempoRange.hidden = !range;
   SELECTORS.metaTempoRange.textContent = range ? `テンポ変化 ${range[0]}–${range[1]} BPM` : "";
-  SELECTORS.metaBars.textContent = adjustBarValue(currentData.total_bars || 0);
+  SELECTORS.metaBars.textContent = String(currentData.total_bars || 0);
   document.querySelectorAll(".sec-row").forEach((row, index) => {
     const section = currentData.sections[index];
     if (!section) return;
-    const { count: barCount } = adjustBarRange(section.start_bar, section.end_bar);
+    const barCount = Number(section.bar_count || Math.max(1, (section.end_bar || 1) - (section.start_bar || 1) + 1));
     const bars = row.querySelector(".sec-bars");
     if (bars) {
       bars.innerHTML = `<span class="subtle">${barCount}小節</span>`;
     }
   });
+  const currentItem = currentSidebarItems.find(item => item.id === currentId);
+  const currentTags = Array.isArray(currentItem?.tags) ? currentItem.tags : [];
   document.querySelectorAll(".si").forEach(row => {
     if (row.dataset.id !== currentId) return;
     const meta = row.querySelector(".si-meta");
     if (meta) {
       const date = row.dataset.date || "";
-      meta.textContent = `♩${range ? range.join("–") : SELECTORS.metaBpm.textContent}${date ? ` · ${date}` : ""}`;
+      const bpmText = range ? range.join("–") : SELECTORS.metaBpm.textContent;
+      meta.innerHTML = `♩${escapeHtml(bpmText)}${date ? ` · ${escapeHtml(date)}` : ""}${currentTags.length ? ` · <span class="si-tags">${escapeHtml(currentTags.join(" / "))}</span>` : ""}`;
     }
   });
   renderFourBarGrid();
@@ -2415,7 +2349,6 @@ const localizeJobMessage = message => {
     "Queued local audio analysis": "音声ファイルの解析を処理一覧に追加しました",
     "Queued stem separation": "パート分離を処理一覧に追加しました",
     "Queued stem mix export": "パート書き出しを処理一覧に追加しました",
-    "Queued cloud sync": "端末間同期を処理一覧に追加しました",
     "Queued score preview": "楽譜プレビューを処理一覧に追加しました",
     "Queued score extraction": "楽譜抽出を処理一覧に追加しました",
     "Rendering stem mix": "パートのミックスを書き出しています",
@@ -2423,6 +2356,7 @@ const localizeJobMessage = message => {
     "Separating stems": "パートを分離しています",
     "Loaded from cache": "保存済みの解析結果を読み込みました",
     "Fetching title": "動画タイトルを取得しています",
+    "Fetching metadata": "動画情報を取得しています",
     "Downloading audio": "音声をダウンロードしています",
     "Using cached audio": "保存済みの音声を使用します",
     "Downloading video": "動画をダウンロードしています",
@@ -2432,14 +2366,7 @@ const localizeJobMessage = message => {
     "Preparing playback video": "再生用の動画を準備しています",
     "Saving results": "解析結果を保存しています",
     "Analysis complete": "解析が完了しました",
-    "Preparing cloud asset URLs": "クラウド用URLを準備しています",
-    "Uploading session assets to R2": "楽曲データをクラウドへ送信しています",
     "Stems ready": "パートの準備ができました",
-    "Exporting static assets": "公開用データを書き出しています",
-    "Updating R2 CORS": "クラウドの接続設定を更新しています",
-    "Uploading manifest": "楽曲一覧をクラウドへ送信しています",
-    "Uploading folders": "フォルダー情報をクラウドへ送信しています",
-    "Uploading static app": "アプリをクラウドへ送信しています",
   };
   if (exact[raw]) return exact[raw];
   if (/^Starting WSL analyzer on /i.test(raw)) return "曲構成の解析を開始しています";
@@ -2453,7 +2380,6 @@ const localizeJobMessage = message => {
     const stem = raw.replace(/^Encoding /i, "").toLowerCase();
     return `${({ vocals: "ボーカル", drums: "ドラム", bass: "ベース", other: "その他" })[stem] || stem}を変換しています`;
   }
-  if (/^Uploading /i.test(raw)) return `${raw.replace(/^Uploading /i, "")}をクラウドへ送信しています`;
   return raw;
 };
 
@@ -2473,7 +2399,6 @@ const jobHistoryTitle = (job, libraryItems = currentSidebarItems) => {
     analysis: "曲構成の解析",
     stems: "パート分離",
     "stem-export": "パート書き出し",
-    "cloud-sync": "端末間同期",
     "score-preview": "楽譜プレビュー",
     "score-extract": "楽譜抽出",
   };
@@ -2549,7 +2474,6 @@ const queueOperationLabel = kind => ({
   "stem-export": "パート書き出し",
   "score-preview": "楽譜プレビュー",
   "score-extract": "楽譜抽出",
-  "cloud-sync": "端末間同期",
 })[kind] || "処理";
 
 const QUEUE_MINIMIZED_KEY = "practice_lab_queue_minimized_v1";
@@ -2745,7 +2669,7 @@ const restoredJobLabel = status => {
 };
 
 const restoreInterruptedJobs = async () => {
-  if (!hasServer || staticLibraryMode) return;
+  if (!hasServer) return;
   try {
     const response = await fetch("/jobs?recoverable=true", { cache: "no-store" });
     if (!response.ok) return;
@@ -2769,7 +2693,6 @@ const SETTINGS_SECTION_TITLES = {
   playback: "再生・同期",
   analysis: "解析環境",
   features: "追加機能",
-  cloud: "クラウド連携",
   storage: "ストレージ",
   history: "処理履歴",
   updates: "アップデート",
@@ -2786,41 +2709,15 @@ const selectSettingsSection = section => {
   });
   SELECTORS.settingsTitle.textContent = SETTINGS_SECTION_TITLES[selected];
   const editable = selected === "playback" || selected === "general"
-    || selected === "cloud"
     || (selected === "analysis" && desktopSettings?.platform === "win32");
   SELECTORS.settingsSave.hidden = !editable;
   SELECTORS.settingsCancel.textContent = editable ? "キャンセル" : "閉じる";
   SELECTORS.settingsSaveStatus.textContent = "";
 };
 
-const syncCloudFieldsState = () => {
-  SELECTORS.settingsCloudFields?.classList.toggle("disabled", !SELECTORS.settingsCloudEnabled?.checked);
-};
-
 const syncClickOptionFieldsState = () => {
   SELECTORS.settingsClickPitchField.hidden = SELECTORS.settingsClickSound.value !== "classic";
   SELECTORS.settingsVoicePitchField.hidden = SELECTORS.settingsClickSound.value !== "voice";
-};
-
-const renderCloudStatus = status => {
-  cloudStatus = status || { configured: false };
-  if (!SELECTORS.btnCloudSync || staticLibraryMode) return;
-  if (cloudStatus.configured) {
-    SELECTORS.btnCloudSync.innerHTML = `<span class="topbar-sync-content"><i data-lucide="refresh-cw"></i><span>端末間同期</span></span>`;
-    SELECTORS.btnCloudSync.title = cloudStatus.bucket ? `${cloudStatus.bucket}を介して端末間同期` : "自分のR2を介して端末間同期";
-  } else {
-    SELECTORS.btnCloudSync.innerHTML = `<span class="topbar-sync-content"><i data-lucide="cloud"></i><span>クラウド連携</span></span>`;
-    SELECTORS.btnCloudSync.title = "自分のCloudflare R2を連携";
-  }
-  lucide.createIcons();
-};
-
-const refreshCloudStatus = async () => {
-  if (!hasServer || staticLibraryMode) return;
-  try {
-    const response = await fetch("/cloud/status", { cache: "no-store" });
-    if (response.ok) renderCloudStatus(await response.json());
-  } catch {}
 };
 
 const refreshSettingsAnalysisStatus = async () => {
@@ -2871,7 +2768,7 @@ const renderOptionalFeatures = features => {
 };
 
 const loadOptionalFeatures = async () => {
-  if (!hasServer || staticLibraryMode) return;
+  if (!hasServer) return;
   try {
     const response = await fetch("/features", { cache: "no-store" });
     const features = await response.json();
@@ -2935,7 +2832,6 @@ const openSettings = async (section = "general") => {
     return;
   }
   desktopSettings = await desktop.getSettings();
-  const cloud = desktopSettings.cloud || {};
   const isWindows = desktopSettings.platform === "win32";
   SELECTORS.settingsAnalysisModes.hidden = !isWindows;
   SELECTORS.settingsAnalysisCpu.checked = desktopSettings.analysisMode !== "nvidia";
@@ -2973,25 +2869,7 @@ const openSettings = async (section = "general") => {
   }
   SELECTORS.settingsDataPath.textContent = desktopSettings.dataPath || "";
   SELECTORS.settingsVersion.textContent = `${desktopSettings.productName || "PracticeLab"} ${desktopSettings.version || ""}`;
-  SELECTORS.settingsCloudEnabled.checked = !!cloud.enabled;
-  SELECTORS.settingsCloudAccount.value = cloud.accountId || "";
-  SELECTORS.settingsCloudBucket.value = cloud.bucket || "";
-  SELECTORS.settingsCloudAccessKey.value = cloud.accessKeyId || "";
-  SELECTORS.settingsCloudSecret.value = "";
-  SELECTORS.settingsCloudSecret.placeholder = cloud.hasSecret ? "保存済み（変更する場合だけ入力）" : "シークレットアクセスキー";
-  SELECTORS.settingsCloudPublicUrl.value = cloud.publicBaseUrl || "";
-  SELECTORS.settingsCloudPrefix.value = cloud.prefix || "sessions";
-  SELECTORS.settingsCloudEndpoint.value = cloud.endpointUrl || "";
-  SELECTORS.settingsCloudState.className = `settings-cloud-state${cloudStatus.configured ? " ok" : ""}`;
-  SELECTORS.settingsCloudState.textContent = cloudStatus.configured
-    ? `${cloudStatus.bucket || "R2"}と連携済み${cloudStatus.viewerUrl ? ` · ${cloudStatus.viewerUrl}` : ""}`
-    : "未連携です。設定は利用者ごとにこのPCへ保存されます。";
-  SELECTORS.settingsCloudExport.disabled = !cloud.enabled || !cloud.hasSecret;
-  SELECTORS.settingsCloudExport.title = cloud.enabled && cloud.hasSecret
-    ? "保存済みのクラウド連携設定を書き出す"
-    : "先にクラウド連携設定を保存してください";
   SELECTORS.settingsSaveStatus.textContent = "";
-  syncCloudFieldsState();
   selectSettingsSection(section);
   SELECTORS.settingsDialog.showModal();
   lucide.createIcons();
@@ -3004,7 +2882,8 @@ const openSettings = async (section = "general") => {
 const closeSettings = () => SELECTORS.settingsDialog?.close();
 
 const saveSettings = async () => {
-  if (document.querySelector("[data-settings-section].active")?.dataset.settingsSection === "playback") {
+  const activeSection = document.querySelector("[data-settings-section].active")?.dataset.settingsSection || "general";
+  if (activeSection === "playback") {
     const fields = ["settings-sync-adjustment", "settings-sync-manual"].map(id => document.getElementById(id));
     const mode = document.getElementById("settings-sync-mode").value;
     const field = mode === "auto" ? fields[0] : mode === "manual" ? fields[1] : null;
@@ -3017,32 +2896,10 @@ const saveSettings = async () => {
     closeSettings();
     return;
   }
-  const desktop = window.practiceLabDesktop;
-  if (!desktop?.saveSettings) return;
-  const enabled = SELECTORS.settingsCloudEnabled.checked;
-  if (enabled && !SELECTORS.settingsCloudSecret.value && !desktopSettings?.cloud?.hasSecret) {
-    SELECTORS.settingsSaveStatus.textContent = "シークレットアクセスキーを入力してください。";
-    return;
-  }
+
   SELECTORS.settingsSave.disabled = true;
   SELECTORS.settingsSaveStatus.textContent = "設定を保存しています...";
   try {
-    localStorage.setItem("practice_lab_settings_saved", enabled ? "test-cloud" : "saved");
-    await desktop.saveSettings({
-      activateCloud: document.querySelector("[data-settings-section].active")?.dataset.settingsSection === "cloud",
-      autoUpdate: SELECTORS.settingsAutoUpdate.checked,
-      analysisMode: SELECTORS.settingsAnalysisNvidia?.checked ? "nvidia" : "cpu",
-      cloud: {
-        enabled,
-        accountId: SELECTORS.settingsCloudAccount.value,
-        bucket: SELECTORS.settingsCloudBucket.value,
-        accessKeyId: SELECTORS.settingsCloudAccessKey.value,
-        secretAccessKey: SELECTORS.settingsCloudSecret.value,
-        publicBaseUrl: SELECTORS.settingsCloudPublicUrl.value,
-        prefix: SELECTORS.settingsCloudPrefix.value,
-        endpointUrl: SELECTORS.settingsCloudEndpoint.value,
-      },
-    });
     const previousVoicePitch = voicePitch;
     clickSound = normalizeClickSound(SELECTORS.settingsClickSound.value);
     clickPitch = normalizeClickPitch(SELECTORS.settingsClickPitch.value);
@@ -3050,135 +2907,28 @@ const saveSettings = async () => {
     saveCfg("clickSound", clickSound);
     saveCfg("clickPitch", clickPitch);
     saveCfg("voicePitch", voicePitch);
+    flushDesktopCfg();
     updateAlignedClickOutput();
     if (voicePitch !== previousVoicePitch && currentData) void rebuildAlignedClicks();
-    SELECTORS.settingsSaveStatus.textContent = "保存しました。設定を反映します...";
-    setTimeout(closeSettings, 150);
+
+    let restarting = false;
+    const desktop = window.practiceLabDesktop;
+    if (desktop?.saveSettings) {
+      const result = await desktop.saveSettings({
+        autoUpdate: SELECTORS.settingsAutoUpdate.checked,
+        analysisMode: SELECTORS.settingsAnalysisNvidia?.checked ? "nvidia" : "cpu",
+      });
+      desktopSettings = result || desktopSettings;
+      restarting = !!result?.restarting;
+    }
+    SELECTORS.settingsSaveStatus.textContent = restarting
+      ? "保存しました。解析環境を反映するため再起動します..."
+      : "保存しました。";
+    setTimeout(closeSettings, restarting ? 250 : 120);
   } catch (error) {
     SELECTORS.settingsSaveStatus.textContent = error.message;
-    localStorage.removeItem("practice_lab_settings_saved");
   } finally {
     SELECTORS.settingsSave.disabled = false;
-  }
-};
-
-const exportCloudConnection = async () => {
-  const desktop = window.practiceLabDesktop;
-  if (!desktop?.exportCloudConnection) return;
-  SELECTORS.settingsCloudExport.disabled = true;
-  SELECTORS.settingsSaveStatus.textContent = "暗号化接続ファイルを準備しています...";
-  try {
-    const exported = await desktop.exportCloudConnection();
-    if (exported.canceled) {
-      SELECTORS.settingsSaveStatus.textContent = "";
-      return;
-    }
-    SELECTORS.settingsSaveStatus.textContent = `${exported.fileName}を保存しました。`;
-    await showReveal(
-      `この復号コードをMacで入力します。接続ファイルとは別の方法で渡し、読み込み後はファイルを削除してください。`,
-      exported.code,
-      { title: "接続ファイルを保存しました", confirmLabel: "閉じる" },
-    );
-  } catch (error) {
-    SELECTORS.settingsSaveStatus.textContent = error.message;
-  } finally {
-    SELECTORS.settingsCloudExport.disabled = !desktopSettings?.cloud?.enabled || !desktopSettings?.cloud?.hasSecret;
-  }
-};
-
-const importCloudConnection = async () => {
-  const desktop = window.practiceLabDesktop;
-  if (!desktop?.chooseCloudConnection || !desktop?.importCloudConnection) return;
-  SELECTORS.settingsCloudImport.disabled = true;
-  SELECTORS.settingsSaveStatus.textContent = "";
-  try {
-    const selected = await desktop.chooseCloudConnection();
-    if (selected.canceled) return;
-    const code = await showPrompt(
-      `${selected.fileName}の書き出し元に表示された復号コードを入力してください。`,
-      "",
-      { title: "接続ファイルを読み込む", confirmLabel: "読み込む", inputType: "password" },
-    );
-    if (code === null) return;
-    SELECTORS.settingsSaveStatus.textContent = "接続情報を復号して保存しています...";
-    localStorage.setItem("practice_lab_settings_saved", "test-cloud");
-    desktopSettings = await desktop.importCloudConnection({ selectionId: selected.selectionId, code });
-    SELECTORS.settingsSaveStatus.textContent = "接続情報を保存しました。設定を反映します...";
-    setTimeout(closeSettings, 150);
-  } catch (error) {
-    localStorage.removeItem("practice_lab_settings_saved");
-    SELECTORS.settingsSaveStatus.textContent = error.message;
-  } finally {
-    SELECTORS.settingsCloudImport.disabled = false;
-  }
-};
-
-const verifySavedCloudSettings = async () => {
-  const action = localStorage.getItem("practice_lab_settings_saved");
-  if (!action) return;
-  localStorage.removeItem("practice_lab_settings_saved");
-  if (action !== "test-cloud") return;
-  try {
-    const response = await fetch("/cloud/test", { method: "POST" });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.detail || "R2へ接続できませんでした");
-    await refreshCloudStatus();
-    await showAlert(`${payload.bucket}への接続を確認しました。`, { title: "クラウド連携完了" });
-  } catch (error) {
-    await showAlert(`${error.message}\n設定画面から入力内容を確認してください。`, { title: "クラウドへ接続できませんでした" });
-  }
-};
-
-const syncCloudLibrary = async () => {
-  if (!hasServer || staticLibraryMode) return;
-  if (window.practiceLabDesktop?.prepareCloud) {
-    try {
-      await window.practiceLabDesktop.prepareCloud();
-      await refreshCloudStatus();
-    } catch (error) {
-      await showAlert(error.message, { title: "クラウド連携を有効にできませんでした" });
-      return;
-    }
-  }
-  if (!cloudStatus.configured) {
-    await openSettings("cloud");
-    return;
-  }
-  const destination = cloudStatus.bucket ? `「${cloudStatus.bucket}」` : "自分のR2";
-  const approved = await showConfirm(
-    `この端末と${destination}の曲・解析結果・音声・動画・パート音声・フォルダーを双方向に同期します。別端末で明示的に削除した曲は、この端末からも削除されます。続けますか？`,
-    { title: "端末間同期", confirmLabel: "同期する" },
-  );
-  if (!approved) return;
-  SELECTORS.btnCloudSync.disabled = true;
-  try {
-    const response = await fetch("/cloud/sync", {
-      method: "POST",
-    });
-    const submitted = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(submitted.detail || `同期に失敗しました (${response.status})`);
-    trackQueuedJob(submitted.jobId, {
-      label: "端末間同期",
-      onDone: async result => {
-        await loadHistory();
-        const deletedSessionIds = Array.isArray(result?.deletedSessionIds) ? result.deletedSessionIds : [];
-        const currentSessionWasDeleted = currentId && deletedSessionIds.includes(currentId);
-        const conflicts = Array.isArray(result?.conflicts) ? result.conflicts.length : 0;
-        const summary = [
-          `送信 ${Number(result?.uploaded || 0)}件`,
-          `受信 ${Number(result?.downloaded || 0)}曲`,
-          `削除反映 ${Number(result?.deleted || 0)}曲`,
-          `接続端末 ${Number(result?.deviceCount || 1)}台`,
-        ];
-        if (conflicts) summary.push(`競合 ${conflicts}件（新しい変更を採用）`);
-        await showAlert(summary.join(" · "), { title: "端末間同期が完了しました" });
-        if (currentSessionWasDeleted) window.location.reload();
-      },
-    });
-  } catch (error) {
-    await showAlert(error.message, { title: "クラウド同期に失敗しました" });
-  } finally {
-    SELECTORS.btnCloudSync.disabled = false;
   }
 };
 
@@ -3267,7 +3017,7 @@ const renderFourBarGrid = () => {
   for (const section of currentData.sections) {
     const start = Math.max(0, Math.min(duration, section.start_time));
     const end = Math.max(start, Math.min(duration, section.end_time));
-    const { count: barCount } = adjustBarRange(section.start_bar, section.end_bar);
+    const barCount = Number(section.bar_count || Math.max(1, (section.end_bar || 1) - (section.start_bar || 1) + 1));
     if (!(end > start) || barCount < 1) continue;
 
     // Every section begins a new four-bar count: 0, 4, 8... within that section only.
@@ -3370,6 +3120,15 @@ const applyCustomLoopRange = (start, end) => {
   }
   selectedIdxs = new Set();
   customLoopRange = range;
+  if (!loopOn) {
+    loopOn = true;
+    saveCfg("loop", true);
+    if (autoNextOn) {
+      autoNextOn = false;
+      saveCfg(autoNextKey, false);
+    }
+    updatePlaybackModeButtons();
+  }
   renderCustomLoopRange();
   updateSelectionUI();
   playFromTime(range.start);
@@ -3379,7 +3138,7 @@ const renderStemPanel = assets => {
   const available = hasStemAssets(assets);
   SELECTORS.stemPanel.classList.toggle("missing", !available);
   SELECTORS.btnGenerateStems.textContent = available ? "再生成" : "生成";
-  SELECTORS.btnGenerateStems.hidden = !hasServer || staticLibraryMode;
+  SELECTORS.btnGenerateStems.hidden = !hasServer;
   SELECTORS.btnGenerateStems.disabled = !currentId || !hasServer;
   SELECTORS.stemExportActions.hidden = !available || !hasServer;
   SELECTORS.stemExportClick.disabled = !currentData?.beats?.length;
@@ -3441,6 +3200,10 @@ const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateS
   loopPresentationSeek = false;
   for (const button of [SELECTORS.btnPlay, SELECTORS.btnFsPlay, SELECTORS.btnMetro, SELECTORS.btnFsMetro]) button.disabled = true;
   SELECTORS.waveformLoading.hidden = false;
+  if (SELECTORS.audioError) {
+    SELECTORS.audioError.hidden = true;
+    SELECTORS.audioError.textContent = "";
+  }
   for (const output of alignedOutputs.values()) output.destroy();
   alignedOutputs.clear();
   if (ws) {
@@ -3482,6 +3245,10 @@ const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateS
     for (const url of preparedUrls) URL.revokeObjectURL(url);
     if (preparation.signal.aborted) return null;
     SELECTORS.waveformLoading.hidden = true;
+    if (SELECTORS.audioError) {
+      SELECTORS.audioError.textContent = `音声を読み込めませんでした: ${error.message || "ファイルを確認してください"}`;
+      SELECTORS.audioError.hidden = false;
+    }
     SELECTORS.status.className = "status err";
     SELECTORS.status.textContent = error.message;
     return null;
@@ -3500,8 +3267,10 @@ const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateS
 
   ws = WaveSurfer.create({
     container: "#waveform",
-    waveColor: "#2e2e2e",
-    progressColor: "#f97316",
+    waveColor: "#484848",
+    progressColor: "#29d3b8",
+    cursorColor: "#f2f2f2",
+    cursorWidth: 2,
     url: audioUrl,
     // Reuse the original waveform: decoding the multichannel container again
     // would duplicate every stem solely to draw a two-dimensional waveform.
@@ -3509,7 +3278,7 @@ const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateS
     height: isMobileViewport() ? 44 : 64,
     barWidth: 2,
     barGap: 1,
-    barRadius: 2,
+    barRadius: 1,
     plugins: [RegionsPlugin.create()],
   });
 
@@ -3819,10 +3588,10 @@ const setupControls = () => {
     }
     updatePlaybackModeButtons();
     if (!loopOn) {
-      clearCustomLoopRange();
+      updateSelectionUI();
       return;
     }
-    if (selectedIdxs.size) {
+    if (!customLoopRange && selectedIdxs.size) {
       applySectionLoopRange([...selectedIdxs]);
       return;
     }
@@ -3855,27 +3624,6 @@ const setupControls = () => {
   document.getElementById("btn-original-mix").onclick = () => stemTransport.useOriginal();
   SELECTORS.btnExportStemMix.onclick = () => exportStemMix();
   SELECTORS.stemExportClick.onchange = updateStemExportButton;
-  SELECTORS.btnBpmHalf.onclick = () => {
-    if (!currentId) return;
-    bpmFactor /= 2;
-    saveCfg(bpmCorrectionKey(currentId), bpmFactor);
-    applyBpmDisplay();
-    void rebuildAlignedClicks();
-  };
-  SELECTORS.btnBpmDouble.onclick = () => {
-    if (!currentId) return;
-    bpmFactor *= 2;
-    saveCfg(bpmCorrectionKey(currentId), bpmFactor);
-    applyBpmDisplay();
-    void rebuildAlignedClicks();
-  };
-  SELECTORS.btnBpmReset.onclick = () => {
-    if (!currentId) return;
-    bpmFactor = 1;
-    saveCfg(bpmCorrectionKey(currentId), bpmFactor);
-    applyBpmDisplay();
-    void rebuildAlignedClicks();
-  };
   SELECTORS.btnYouTube.onclick = () => {
     const sourceVideoId = currentData?.sourceVideoId || currentId;
     if (sourceVideoId) window.open(`https://www.youtube.com/watch?v=${sourceVideoId}`, "_blank");
@@ -3963,7 +3711,7 @@ const showResult = (data, id, { autoplay = false } = {}) => {
   pendingPlaybackRestore = null;
   currentData = data;
   currentId = id;
-  SELECTORS.btnEditSections.hidden = !hasServer || staticLibraryMode;
+  SELECTORS.btnEditSections.hidden = !hasServer;
   SELECTORS.btnEditSections.disabled = !data.sections?.length || !data.total_bars;
   saveCfg(lastStructureSessionKey, id);
   currentPlaybackGroup = findPlaybackGroupForSession(id);
@@ -3978,10 +3726,10 @@ const showResult = (data, id, { autoplay = false } = {}) => {
   loopOn = cfg().loop ?? false;
   metroOn = cfg().metro ?? false;
   autoNextOn = cfg()[autoNextKey] ?? false;
-  bpmFactor = getStoredBpmFactor(id);
   playbackRate = clampPlaybackRate(cfg().playbackRate ?? 1);
 
   SELECTORS.structureWorkspace.hidden = false;
+  if (SELECTORS.emptyWelcome) SELECTORS.emptyWelcome.hidden = true;
   SELECTORS.playerCard.hidden = false;
   // The library can finish restoring its song after the user opened Add.
   // Keep that dialog usable instead of hiding its form during restoration.
@@ -3997,7 +3745,6 @@ const showResult = (data, id, { autoplay = false } = {}) => {
   SELECTORS.btnAutoNext.hidden = false;
   SELECTORS.btnYouTube.hidden = !hasServer || isLocalAudio;
   SELECTORS.btnScoreExtractor.hidden = !hasServer || isLocalAudio;
-  SELECTORS.btnCloudSync.hidden = !hasServer || staticLibraryMode;
   SELECTORS.btnReanalyze.hidden = !hasServer;
   SELECTORS.btnClearRange.hidden = true;
 
@@ -4415,7 +4162,7 @@ const renderStorageReport = report => {
 };
 
 const loadStorageReport = async () => {
-  if (!hasServer || staticLibraryMode) return;
+  if (!hasServer) return;
   SELECTORS.storageTotal.textContent = "計算中...";
   SELECTORS.storageList.innerHTML = "";
   lucide.createIcons();
@@ -4468,11 +4215,12 @@ const renderSidebar = (items, { error = "" } = {}) => {
   const validIds = new Set(items.map(item => item.id));
   selectedSessionIds = new Set([...selectedSessionIds].filter(id => validIds.has(id)));
   if (!selectedSessionIds.has(lastSelectedSessionId)) lastSelectedSessionId = null;
-  SELECTORS.sessionPanel.hidden = currentFeature === "score" || (items.length === 0 && !staticLibraryMode);
+  SELECTORS.sessionPanel.hidden = currentFeature === "score" || items.length === 0;
+  updateEmptyWelcomeState();
   if (items.length === 0) {
     SELECTORS.sidebarList.innerHTML = error
       ? `<div class="library-empty library-empty-error"><strong>曲一覧を読み込めませんでした</strong><span>${escapeHtml(error)}</span><button class="mini-btn" id="btn-library-retry" type="button">再読み込み</button></div>`
-      : `<div class="library-empty"><strong>まだ曲がありません</strong><span>デスクトップアプリからクラウド同期すると、ここに表示されます。</span></div>`;
+      : `<div class="library-empty"><strong>まだ曲がありません</strong><span>「新しい解析」からYouTube URLや音声ファイルを追加できます。</span></div>`;
     SELECTORS.sidebarList.querySelector("#btn-library-retry")?.addEventListener("click", async () => {
       await loadHistory();
       if (isMobileViewport()) openMobileSidebar();
@@ -4644,20 +4392,19 @@ SELECTORS.btnMobileLibrary.onclick = openMobileSidebar;
 SELECTORS.sidebarScrim.onclick = closeMobileSidebar;
 
 SELECTORS.tabStructure.onclick = () => setActiveTab("structure");
-if (!staticLibraryMode) {
-  SELECTORS.tabScore.onclick = () => setActiveTab("score");
-  SELECTORS.scorePreviewBtn.onclick = loadScorePreview;
-  SELECTORS.scoreExtractBtn.onclick = extractScore;
-  SELECTORS.scoreUrlInput.addEventListener("keydown", event => {
-    if (event.key === "Enter") loadScorePreview();
-  });
-  SELECTORS.scoreRegionPreset.onchange = () => {
-    if (scorePreviewData) loadScorePreview();
-  };
-  SELECTORS.scoreRegionPercent.onchange = () => {
-    if (scorePreviewData) loadScorePreview();
-  };
-  SELECTORS.scoreTimeMode.onchange = () => {
+SELECTORS.tabScore.onclick = () => setActiveTab("score");
+SELECTORS.scorePreviewBtn.onclick = loadScorePreview;
+SELECTORS.scoreExtractBtn.onclick = extractScore;
+SELECTORS.scoreUrlInput.addEventListener("keydown", event => {
+  if (event.key === "Enter") loadScorePreview();
+});
+SELECTORS.scoreRegionPreset.onchange = () => {
+  if (scorePreviewData) loadScorePreview();
+};
+SELECTORS.scoreRegionPercent.onchange = () => {
+  if (scorePreviewData) loadScorePreview();
+};
+SELECTORS.scoreTimeMode.onchange = () => {
     SELECTORS.scoreTimeRange.hidden = SELECTORS.scoreTimeMode.value !== "range";
     if (scorePreviewData) loadScorePreview();
   };
@@ -4719,12 +4466,10 @@ if (!staticLibraryMode) {
     SELECTORS.scoreRegionBox.classList.remove("dragging", "resizing");
     SELECTORS.scoreRegionBox.releasePointerCapture?.(event.pointerId);
   };
-}
 
 const loadHistory = async () => {
   try {
-    const manifestUrl = staticLibraryMode ? STATIC_MANIFEST_URL : "results/manifest.json";
-    const response = await fetch(manifestUrl, { cache: "no-store" });
+    const response = await fetch("results/manifest.json", { cache: "no-store" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const items = await response.json();
     if (!Array.isArray(items)) throw new Error("曲一覧の形式が正しくありません");
@@ -4735,22 +4480,17 @@ const loadHistory = async () => {
     return restored;
   } catch (error) {
     renderSidebar([], { error: error?.message || "通信を確認して再読み込みしてください" });
-    if (staticLibraryMode && isMobileViewport()) openMobileSidebar();
   }
   return [];
 };
 
 const restoreLastStructureSession = async items => {
   if (!Array.isArray(items) || items.length === 0 || currentId) {
-    if (staticLibraryMode && isMobileViewport() && !currentId) openMobileSidebar();
+    updateEmptyWelcomeState();
     return;
   }
   setActiveTab("structure");
   const lastId = cfg()[lastStructureSessionKey];
-  if (staticLibraryMode && isMobileViewport() && !lastId) {
-    openMobileSidebar();
-    return;
-  }
   const session = items.find(item => item.id === lastId) || items[0];
   await loadResult(session);
 };
@@ -4849,7 +4589,7 @@ const renameSession = async (item, currentList) => {
 };
 
 const queueStemGeneration = async (sessionId, { title = "", silent = false, refreshCurrent = false } = {}) => {
-  if (!sessionId || !hasServer || staticLibraryMode) return null;
+  if (!sessionId || !hasServer) return null;
   if (refreshCurrent) {
     SELECTORS.btnGenerateStems.disabled = true;
     SELECTORS.stemStatus.className = "stem-status";
@@ -5001,53 +4741,27 @@ const doAnalyzeFile = async file => {
 };
 
 const detectServer = async () => {
-  if (isPublishedR2Viewer) {
+  try {
+    const response = await fetch("/healthz", { signal: AbortSignal.timeout(2000) });
+    hasServer = response.ok;
+  } catch {
     hasServer = false;
-    staticLibraryMode = true;
-  } else {
-    try {
-      const response = await fetch("/healthz", { signal: AbortSignal.timeout(2000) });
-      hasServer = response.ok;
-      staticLibraryMode = !hasServer && !!STATIC_MANIFEST_URL;
-    } catch {
-      hasServer = false;
-      staticLibraryMode = !!STATIC_MANIFEST_URL;
-    }
-  }
-
-  if (staticLibraryMode) {
-    setActiveTab("structure");
-    SELECTORS.inputCard.hidden = true;
-    SELECTORS.offlineBadge.hidden = false;
-    SELECTORS.offlineBadge.textContent = "ライブラリ";
-    SELECTORS.btnReanalyze.hidden = true;
-    SELECTORS.btnCloudSync.hidden = true;
-    SELECTORS.btnAddFolder.hidden = true;
-    SELECTORS.btnStorage.hidden = true;
-    if (SELECTORS.btnJobHistory) SELECTORS.btnJobHistory.hidden = true;
-    setScoreFeatureVisible(false);
-    SELECTORS.status.className = "status ok";
-    SELECTORS.status.textContent = "静的ライブラリモード";
-    return;
   }
 
   if (!hasServer) {
     SELECTORS.inputCard.hidden = true;
     SELECTORS.offlineBadge.hidden = false;
     SELECTORS.btnReanalyze.hidden = true;
-    SELECTORS.btnCloudSync.hidden = true;
     SELECTORS.btnStorage.hidden = true;
-    if (SELECTORS.btnJobHistory) SELECTORS.btnJobHistory.hidden = true;
     return;
   }
 
-  SELECTORS.btnCloudSync.hidden = false;
   SELECTORS.btnStorage.hidden = false;
-  if (SELECTORS.btnJobHistory) SELECTORS.btnJobHistory.hidden = false;
   SELECTORS.btnNewUrl.hidden = currentFeature === "score";
 };
 
 const renderDesktopSystemStatus = status => {
+  desktopSystemStatus = status || null;
   if (!status?.desktop || !SELECTORS.desktopStatus) return;
   if (status.ready) {
     SELECTORS.desktopStatus.hidden = true;
@@ -5253,13 +4967,17 @@ document.addEventListener("pointercancel", finishRangePointer, { capture: true }
 
 document.addEventListener("keydown", event => {
   if (event.key === "Escape") {
-    hideContextMenu();
-    setVideoFullscreen(false);
-    closeMobileSidebar();
-  }
-  if (event.key === "Escape" && customLoopRange) {
-    clearCustomLoopRange();
-    return;
+    const contextOpen = !SELECTORS.contextMenu.hidden;
+    const fullscreenOpen = document.body.classList.contains("video-fullscreen-mode");
+    const mobileSidebarOpen = document.body.classList.contains("sidebar-open");
+    if (contextOpen) hideContextMenu();
+    if (fullscreenOpen) setVideoFullscreen(false);
+    if (mobileSidebarOpen) closeMobileSidebar();
+    if (contextOpen || fullscreenOpen || mobileSidebarOpen) return;
+    if (customLoopRange) {
+      clearCustomLoopRange();
+      return;
+    }
   }
   if (event.defaultPrevented || !acceptsPlaybackShortcuts(event.target, {
     dialogOpen: !!document.querySelector('dialog[open]'),
@@ -5322,9 +5040,12 @@ SELECTORS.inputCard.addEventListener("drop", event => {
   doAnalyzeFile(event.dataTransfer?.files?.[0]);
 });
 SELECTORS.scoreProcessingMode?.addEventListener("change", syncScoreOptionAvailability);
-SELECTORS.btnCloudSync?.addEventListener("click", syncCloudLibrary);
+SELECTORS.btnWelcomeAdd?.addEventListener("click", () => openAnalysisDialog());
+SELECTORS.btnWelcomeAudio?.addEventListener("click", () => {
+  openAnalysisDialog();
+  SELECTORS.audioFileInput.click();
+});
 SELECTORS.btnStorage?.addEventListener("click", openStorageSettings);
-SELECTORS.btnJobHistory?.addEventListener("click", openJobHistory);
 SELECTORS.jobHistoryRefresh?.addEventListener("click", loadJobHistory);
 SELECTORS.btnSettings?.addEventListener("click", () => openSettings("general"));
 SELECTORS.btnTopSettings?.addEventListener("click", () => openSettings("general"));
@@ -5334,9 +5055,6 @@ void refreshAudioOutput();
 SELECTORS.settingsClose?.addEventListener("click", closeSettings);
 SELECTORS.settingsCancel?.addEventListener("click", closeSettings);
 SELECTORS.settingsSave?.addEventListener("click", saveSettings);
-SELECTORS.settingsCloudExport?.addEventListener("click", exportCloudConnection);
-SELECTORS.settingsCloudImport?.addEventListener("click", importCloudConnection);
-SELECTORS.settingsCloudEnabled?.addEventListener("change", syncCloudFieldsState);
 SELECTORS.settingsClickSound?.addEventListener("change", syncClickOptionFieldsState);
 SELECTORS.settingsDialog?.querySelectorAll("[data-settings-section]").forEach(button => {
   button.addEventListener("click", () => {
@@ -5561,11 +5279,10 @@ syncScoreOptionAvailability();
 renderScoreHistory();
 await detectServer();
 if (SELECTORS.btnTopSettings) {
-  SELECTORS.btnTopSettings.hidden = !window.practiceLabDesktop?.getSettings || staticLibraryMode;
+  SELECTORS.btnTopSettings.hidden = !window.practiceLabDesktop?.getSettings;
 }
 initDesktopUpdates();
 initDesktopCommands();
-await refreshCloudStatus();
 if (window.practiceLabDesktop?.getSettings) setScoreFeatureVisible(false);
 await loadOptionalFeatures();
 await loadSharedFolders();
@@ -5576,4 +5293,3 @@ const initialHistory = await loadHistory();
 void refreshDesktopSystemStatus();
 await restoreInterruptedJobs();
 await restoreLastStructureSession(initialHistory);
-void verifySavedCloudSettings();

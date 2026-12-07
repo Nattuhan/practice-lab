@@ -23,7 +23,7 @@ const PLAYER_SETTING_KEYS = new Set([
   "stemMixRestore",
 ]);
 
-const PLAYER_SETTING_PREFIXES = ["bpmFactor:", "clickOffsetHalfBeat:"];
+const PLAYER_SETTING_PREFIXES = ["clickOffsetHalfBeat:"];
 
 function isAllowedPlayerSettingKey(key) {
   return PLAYER_SETTING_KEYS.has(key) || PLAYER_SETTING_PREFIXES.some(prefix => key.startsWith(prefix));

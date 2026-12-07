@@ -32,7 +32,7 @@ class SavedReanalysisTests(unittest.TestCase):
                 for name in ('set_job_status', 'export_static_assets'):
                     stack.enter_context(patch.object(services, name))
                 forbidden = [stack.enter_context(patch.object(services, name, side_effect=AssertionError(name)))
-                             for name in ('download_video', 'get_title', 'convert_wav_to_mp3', 'publish_video', 'create_stems', 'publish_session_to_cloud')]
+                             for name in ('download_video', 'get_video_metadata', 'convert_wav_to_mp3', 'publish_video', 'create_stems')]
                 updated = services.reanalyze_saved_audio('sample')
                 self.assertEqual(updated['bpm'], 162)
                 self.assertEqual(updated['title'], old['title'])

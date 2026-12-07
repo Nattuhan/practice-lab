@@ -7,9 +7,9 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from practice_lab import services
-from practice_lab.cloud_storage import R2Config, build_r2_session_assets, delete_session_assets, get_r2_config
 from practice_lab.config import load_env_files
-from practice_lab.services import apply_bpm_factor_to_result, get_analyzer_runtime_config, repair_double_time_beats
+from practice_lab.models import StorageCleanupRequest
+from practice_lab.services import get_analyzer_runtime_config, repair_double_time_beats
 from practice_lab.storage import attach_session_assets, build_manifest_entry
 
 
@@ -25,52 +25,6 @@ class CliLogTests(unittest.TestCase):
         rendered = output.getvalue().decode("cp932")
         self.assertIn("[local-test]", rendered)
         self.assertIn(r"\u2588", rendered)
-
-
-class CloudPublicationSafetyTests(unittest.TestCase):
-    def test_session_changes_do_not_publish_until_manual_sync(self):
-        with (
-            patch.dict(os.environ, {"R2_AUTO_PUBLISH": "0"}, clear=False),
-            patch.object(services, "get_r2_config") as get_config,
-        ):
-            services.publish_session_to_cloud(
-                "session-id",
-                {},
-                Path("session.json"),
-                Path("audio.mp3"),
-                None,
-            )
-        get_config.assert_not_called()
-
-    def test_failed_cloud_upload_does_not_replace_local_asset_urls(self):
-        config = R2Config(
-            bucket="bucket",
-            endpoint_url="https://example.invalid",
-            access_key_id="access",
-            secret_access_key="secret",
-            public_base_url="https://cdn.example",
-        )
-        data = attach_session_assets({"id": "session-id", "title": "Song", "bpm": 120})
-        original_assets = dict(data["assets"])
-        with (
-            tempfile.TemporaryDirectory() as temp_dir,
-            patch.dict(os.environ, {"R2_AUTO_PUBLISH": "1"}, clear=False),
-            patch.object(services, "get_r2_config", return_value=config),
-            patch.object(services, "load_manifest", return_value=[{
-                "id": "session-id", "title": "Song", "bpm": 120, "date": "2026-08-30",
-            }]),
-            patch.object(services, "upload_session_assets", side_effect=OSError("offline")),
-            patch.object(services, "cli_log"),
-        ):
-            root = Path(temp_dir)
-            result_file = root / "session.json"
-            audio_file = root / "audio.mp3"
-            result_file.write_text("{}", encoding="utf-8")
-            audio_file.write_bytes(b"audio")
-
-            services.publish_session_to_cloud("session-id", data, result_file, audio_file, None)
-
-        self.assertEqual(data["assets"], original_assets)
 
 
 class AudioConversionTests(unittest.TestCase):
@@ -134,27 +88,27 @@ class JobQueueTests(unittest.TestCase):
             with services.JOB_LOCK:
                 services.JOBS.pop(job_id, None)
 
-    def test_cloud_sync_uses_a_separate_network_queue(self):
-        job_id = "cloud:queue-test"
-        cloud_queue = MagicMock()
+    def test_fast_jobs_use_a_separate_queue(self):
+        job_id = "song:stem-export:queue-test"
+        fast_queue = MagicMock()
         compute_queue = MagicMock()
         try:
             with (
                 patch.object(services, "ensure_job_worker") as ensure,
-                patch.object(services, "CLOUD_JOB_QUEUE", cloud_queue),
+                patch.object(services, "FAST_JOB_QUEUE", fast_queue),
                 patch.object(services, "JOB_QUEUE", compute_queue),
                 patch.object(services, "cli_log"),
                 patch.object(services, "persist_jobs_locked"),
             ):
                 services.submit_queued_job(
                     job_id,
-                    "Queued cloud sync",
+                    "Queued stem mix export",
                     lambda: {},
-                    kind="cloud-sync",
+                    kind="stem-export",
                 )
 
-            ensure.assert_called_once_with("cloud")
-            cloud_queue.put.assert_called_once()
+            ensure.assert_called_once_with("fast")
+            fast_queue.put.assert_called_once()
             compute_queue.put.assert_not_called()
         finally:
             with services.JOB_LOCK:
@@ -229,7 +183,7 @@ class JobQueueTests(unittest.TestCase):
                 store = Path(temp_dir) / "jobs.json"
                 store.write_text(
                     '[{"id":"job-1","stage":"running","message":"Working","done":false,'
-                    '"spec":{"type":"cloud_sync","jobId":"job-1"}}]',
+                    '"spec":{"type":"stems","jobId":"job-1","videoId":"song-1"}}]',
                     encoding="utf-8",
                 )
                 with patch.object(services, "JOB_STORE_FILE", store):
@@ -241,7 +195,7 @@ class JobQueueTests(unittest.TestCase):
                 self.assertEqual(status["stage"], "interrupted")
                 self.assertTrue(status["done"])
                 self.assertTrue(status["resumable"])
-                self.assertEqual(services.get_resumable_job_spec("job-1")["type"], "cloud_sync")
+                self.assertEqual(services.get_resumable_job_spec("job-1")["type"], "stems")
         finally:
             services.JOBS.clear()
             services.JOBS.update(previous_jobs)
@@ -293,77 +247,12 @@ class SessionAssetTests(unittest.TestCase):
         self.assertEqual(entry["lastOpenedAt"], "2026-08-10T10:00:00+00:00")
 
 
-class R2ConfigTests(unittest.TestCase):
-    def test_r2_is_disabled_by_default(self):
-        with patch.dict(os.environ, {"PRACTICE_LAB_SKIP_ENV_FILE": "1"}, clear=True):
-            self.assertIsNone(get_r2_config())
-
-    def test_builds_endpoint_from_account_id(self):
-        with patch.dict(
-            os.environ,
-            {
-                "R2_ENABLED": "1",
-                "R2_BUCKET": "practice-lab",
-                "CLOUDFLARE_ACCOUNT_ID": "account123",
-                "R2_ACCESS_KEY_ID": "key",
-                "R2_SECRET_ACCESS_KEY": "secret",
-                "R2_PUBLIC_BASE_URL": "https://assets.example.com/",
-                "PRACTICE_LAB_SKIP_ENV_FILE": "1",
-            },
-            clear=True,
-        ):
-            config = get_r2_config()
-
-        self.assertIsNotNone(config)
-        self.assertEqual(config.endpoint_url, "https://account123.r2.cloudflarestorage.com")
-        self.assertFalse(config.configure_cors)
-        self.assertEqual(
-            build_r2_session_assets("abc123", config),
-            {
-                "result": "https://assets.example.com/sessions/abc123/session.json",
-                "audio": "https://assets.example.com/sessions/abc123/audio.mp3",
-                "video": "https://assets.example.com/sessions/abc123/video.mp4",
-            },
+class StorageCleanupModelTests(unittest.TestCase):
+    def test_accepts_all_cleanup_categories(self):
+        request = StorageCleanupRequest(
+            categories=["work", "logs", "model-cache", "duplicate-video", "orphaned-public"]
         )
-
-    def test_cors_updates_must_be_explicitly_enabled(self):
-        with patch.dict(
-            os.environ,
-            {
-                "R2_ENABLED": "1",
-                "R2_BUCKET": "practice-lab",
-                "CLOUDFLARE_ACCOUNT_ID": "account123",
-                "R2_ACCESS_KEY_ID": "key",
-                "R2_SECRET_ACCESS_KEY": "secret",
-                "R2_CONFIGURE_CORS": "1",
-                "PRACTICE_LAB_SKIP_ENV_FILE": "1",
-            },
-            clear=True,
-        ):
-            config = get_r2_config()
-
-        self.assertTrue(config.configure_cors)
-
-    def test_deletes_all_session_asset_keys_in_one_request(self):
-        config = R2Config(
-            bucket="practice-lab",
-            endpoint_url="https://example.invalid",
-            access_key_id="key",
-            secret_access_key="secret",
-            prefix="sessions",
-        )
-        client = MagicMock()
-        client.delete_objects.return_value = {}
-
-        with patch("practice_lab.cloud_storage._client", return_value=client):
-            delete_session_assets(["first", "second"], config)
-
-        request = client.delete_objects.call_args.kwargs
-        self.assertEqual(request["Bucket"], "practice-lab")
-        keys = {item["Key"] for item in request["Delete"]["Objects"]}
-        self.assertIn("sessions/first/session.json", keys)
-        self.assertIn("sessions/second/stems/drums.mp3", keys)
-        self.assertEqual(len(keys), 14)
+        self.assertEqual(len(request.categories), 5)
 
 
 class LibraryMetadataTests(unittest.TestCase):
@@ -471,7 +360,6 @@ class DeleteResultsTests(unittest.TestCase):
                 patch.multiple(services, **paths, MANIFEST_FILE=manifest, FOLDERS_FILE=folders),
                 patch.object(services, "cleanup_analysis_workdir"),
                 patch.object(services, "export_static_assets"),
-                patch.object(services, "get_r2_config", return_value=None),
             ):
                 deleted = services.delete_results(["first", "second", "first"])
 
@@ -532,46 +420,6 @@ class AnalyzerRuntimeConfigTests(unittest.TestCase):
             config = get_analyzer_runtime_config()
 
         self.assertEqual(config.device, "cpu")
-
-
-class BpmCorrectionTests(unittest.TestCase):
-    def test_double_bpm_keeps_one_based_inclusive_bar_ranges_consistent(self):
-        data = {
-            "bpm": 100,
-            "total_bars": 8,
-            "beats": [float(value) for value in range(32)],
-            "sections": [
-                {"label": "A", "start_bar": 1, "end_bar": 4, "bar_count": 4},
-                {"label": "B", "start_bar": 5, "end_bar": 8, "bar_count": 4},
-            ],
-        }
-
-        adjusted = apply_bpm_factor_to_result(data, 2)
-
-        self.assertEqual(adjusted["total_bars"], 16)
-        self.assertEqual(
-            [(section["start_bar"], section["end_bar"], section["bar_count"]) for section in adjusted["sections"]],
-            [(1, 8, 8), (9, 16, 8)],
-        )
-
-    def test_half_bpm_keeps_one_based_inclusive_bar_ranges_consistent(self):
-        data = {
-            "bpm": 200,
-            "total_bars": 16,
-            "beats": [float(value) for value in range(64)],
-            "sections": [
-                {"label": "A", "start_bar": 1, "end_bar": 8, "bar_count": 8},
-                {"label": "B", "start_bar": 9, "end_bar": 16, "bar_count": 8},
-            ],
-        }
-
-        adjusted = apply_bpm_factor_to_result(data, 0.5)
-
-        self.assertEqual(adjusted["total_bars"], 8)
-        self.assertEqual(
-            [(section["start_bar"], section["end_bar"], section["bar_count"]) for section in adjusted["sections"]],
-            [(1, 4, 4), (5, 8, 4)],
-        )
 
 
 class BeatRepairTests(unittest.TestCase):

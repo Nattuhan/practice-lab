@@ -17,11 +17,8 @@ from statistics import median
 from pathlib import Path
 
 from .analyzer_backend import analyzer_command, resolve_backend, stem_command
-from .config import DATA_AUDIO_DIR, DATA_DIR, DATA_RESULTS_DIR, DATA_STEMS_DIR, DATA_VIDEO_DIR, DATA_WORK_DIR, DEVICE_SYNC_STATE_FILE, FOLDERS_FILE, MANIFEST_FILE, PUBLIC_AUDIO_DIR, PUBLIC_DIR, PUBLIC_RESULTS_DIR, PUBLIC_STEMS_DIR, PUBLIC_VIDEO_DIR, SOURCE_ROOT, default_wsl_python
-from .cloud_storage import build_r2_session_assets, configure_bucket_cors, delete_session_assets, get_r2_config, upload_file, upload_folders, upload_manifest, upload_session_assets, upload_static_app
-from .cloud_sync import sync_cloud_incremental
-from .device_sync import record_session_deletions
-from .source_media import extract_video_id, get_thumbnail_url, download_video, extract_wav_from_video, get_title, normalize_analysis_range, source_media_cache_paths, trim_audio_range, trim_video_range
+from .config import DATA_AUDIO_DIR, DATA_DIR, DATA_RESULTS_DIR, DATA_STEMS_DIR, DATA_VIDEO_DIR, DATA_WORK_DIR, FOLDERS_FILE, MANIFEST_FILE, PUBLIC_AUDIO_DIR, PUBLIC_DIR, PUBLIC_RESULTS_DIR, PUBLIC_STEMS_DIR, PUBLIC_VIDEO_DIR, SOURCE_ROOT, default_wsl_python
+from .source_media import extract_video_id, get_thumbnail_url, get_video_metadata, download_video, extract_wav_from_video, get_title, normalize_analysis_range, source_media_cache_paths, trim_audio_range, trim_video_range
 from .optional_features import mac_analysis_runtime_executable, windows_cpu_runtime_executable
 from .process_manager import job_process_context, run_process, running_process, start_process, terminate_process, unregister_process
 from .storage import STEM_NAMES, attach_session_assets, build_manifest_entry, export_static_assets, load_manifest, save_json, update_manifest
@@ -35,7 +32,8 @@ WSL_PYTHON = default_wsl_python()
 JOB_LOCK = threading.Lock()
 JOBS: dict[str, dict] = {}
 JOB_QUEUE: queue.Queue["QueuedJob"] = queue.Queue()
-CLOUD_JOB_QUEUE: queue.Queue["QueuedJob"] = queue.Queue()
+FAST_JOB_QUEUE: queue.Queue["QueuedJob"] = queue.Queue()
+FAST_JOB_KINDS = frozenset({"stem-export", "score-preview"})
 JOB_WORKERS_STARTED: set[str] = set()
 JOB_STORE_FILE = DATA_DIR / "jobs.json"
 JOB_STORE_LOADED = False
@@ -370,7 +368,7 @@ def queued_job_worker(job_queue: queue.Queue["QueuedJob"]) -> None:
 
 
 def ensure_job_worker(lane: str = "compute") -> None:
-    job_queue = CLOUD_JOB_QUEUE if lane == "cloud" else JOB_QUEUE
+    job_queue = FAST_JOB_QUEUE if lane == "fast" else JOB_QUEUE
     with JOB_LOCK:
         if lane in JOB_WORKERS_STARTED:
             return
@@ -385,9 +383,9 @@ def ensure_job_worker(lane: str = "compute") -> None:
 
 
 def submit_queued_job(job_id: str, description: str, func, cleanup=None, *, spec: dict | None = None, kind: str | None = None) -> dict:
-    lane = "cloud" if kind == "cloud-sync" else "compute"
+    lane = "fast" if kind in FAST_JOB_KINDS else "compute"
     ensure_job_worker(lane)
-    job_queue = CLOUD_JOB_QUEUE if lane == "cloud" else JOB_QUEUE
+    job_queue = FAST_JOB_QUEUE if lane == "fast" else JOB_QUEUE
     now = time.time()
     with JOB_LOCK:
         existing = JOBS.get(job_id)
@@ -1134,61 +1132,6 @@ def run_stem_splitter(audio_path: Path, video_id: str, job_id: str | None = None
     return stem_dir
 
 
-def adjust_bar_value(value: int, factor: float) -> int:
-    return max(1, round(value * factor))
-
-
-def adjust_bar_range(start_bar: int, end_bar: int, factor: float) -> tuple[int, int, int]:
-    start = max(1, round((start_bar - 1) * factor) + 1)
-    end = max(start, round(end_bar * factor))
-    return start, end, end - start + 1
-
-
-def apply_bpm_factor_to_result(data: dict, factor: float) -> dict:
-    if factor <= 0:
-        raise ValueError("BPM補正係数が不正です")
-
-    adjusted = dict(data)
-    adjusted["bpm"] = round(float(data.get("bpm", 0.0)) * factor, 1)
-    adjusted["total_bars"] = adjust_bar_value(int(data.get("total_bars", 0)), factor)
-
-    beats = list(data.get("beats") or [])
-    if factor == 1:
-        adjusted_beats = beats
-    else:
-        adjusted_beats = beats[:]
-        working_factor = factor
-        while working_factor > 1:
-            expanded = []
-            for index, beat in enumerate(adjusted_beats):
-                expanded.append(beat)
-                next_beat = adjusted_beats[index + 1] if index + 1 < len(adjusted_beats) else None
-                if next_beat is not None:
-                    expanded.append(round((beat + next_beat) / 2, 3))
-            adjusted_beats = expanded
-            working_factor /= 2
-        while working_factor < 1:
-            adjusted_beats = [beat for index, beat in enumerate(adjusted_beats) if index % 2 == 0]
-            working_factor *= 2
-    adjusted["beats"] = adjusted_beats
-    adjusted["downbeats"] = [beat for index, beat in enumerate(adjusted_beats) if index % 4 == 0]
-
-    sections = []
-    for section in data.get("sections") or []:
-        start_bar, end_bar, bar_count = adjust_bar_range(
-            int(section["start_bar"]),
-            int(section["end_bar"]),
-            factor,
-        )
-        updated = dict(section)
-        updated["start_bar"] = start_bar
-        updated["end_bar"] = end_bar
-        updated["bar_count"] = bar_count
-        sections.append(updated)
-    adjusted["sections"] = sections
-    return adjusted
-
-
 def find_downbeat_offset(beats: list[float], downbeats: list[float]) -> int:
     if not beats or not downbeats:
         return 0
@@ -1387,9 +1330,8 @@ def analyze_url(
         ):
             path.unlink(missing_ok=True)
 
-    set_job_status(job_id, "downloading", "Fetching title")
-    title = get_title(url, source_video_id)
-    thumbnail_url = get_thumbnail_url(url)
+    set_job_status(job_id, "downloading", "Fetching metadata")
+    title, thumbnail_url = get_video_metadata(url, source_video_id)
     set_job_display_title(job_id, title)
 
     if not source_video_file.exists():
@@ -1453,7 +1395,6 @@ def analyze_url(
     save_json(result_file, data)
     update_manifest(build_manifest_entry(data, entry_date=date.today().isoformat()))
     export_static_assets()
-    publish_session_to_cloud(video_id, data, result_file, public_audio_file, public_video_file)
     cleanup_analysis_workdir(video_id)
     set_job_status(job_id, "done", "Analysis complete", done=True)
     return data
@@ -1498,7 +1439,6 @@ def analyze_local_audio(
         save_json(result_file, data)
         update_manifest(build_manifest_entry(data, entry_date=date.today().isoformat()))
         export_static_assets()
-        publish_session_to_cloud(session_id, data, result_file, public_audio_file, None)
         cleanup_analysis_workdir(session_id)
         set_job_status(job_id, "done", "Analysis complete", done=True)
         return data
@@ -1507,45 +1447,6 @@ def analyze_local_audio(
         raise
     finally:
         source_path.unlink(missing_ok=True)
-
-
-def publish_session_to_cloud(video_id: str, data: dict, result_file: Path, audio_file: Path, video_file: Path | None) -> None:
-    if os.environ.get("R2_AUTO_PUBLISH") != "1":
-        return
-    config = get_r2_config()
-    if config is None:
-        return
-
-    include_video = video_file is not None and video_file.exists()
-    cloud_assets = build_r2_session_assets(video_id, config, include_video=include_video)
-    set_job_status(video_id, "uploading", "Uploading session assets to R2")
-    try:
-        with tempfile.TemporaryDirectory(prefix="practice-lab-r2-metadata-") as temp_dir:
-            remote_result = Path(temp_dir) / "session.json"
-            remote_manifest = Path(temp_dir) / "manifest.json"
-            remote_data = {**data, "assets": {**data.get("assets", {}), **cloud_assets}}
-            save_json(remote_result, remote_data)
-            manifest = []
-            for item in load_manifest():
-                manifest.append(
-                    build_manifest_entry(remote_data, entry_date=item.get("date") or date.today().isoformat())
-                    if item.get("id") == video_id
-                    else item
-                )
-            save_json(remote_manifest, manifest)
-            upload_session_assets(
-                video_id,
-                result_file=remote_result,
-                audio_file=audio_file,
-                video_file=video_file if include_video else None,
-                config=config,
-            )
-            upload_manifest(config, remote_manifest)
-            upload_folders(config, FOLDERS_FILE)
-    except Exception as exc:
-        if config.required:
-            raise
-        cli_log(video_id, f"R2 upload skipped after failure: {exc}")
 
 
 def create_stems(video_id: str, job_id: str | None = None) -> dict:
@@ -1593,65 +1494,8 @@ def create_stems(video_id: str, job_id: str | None = None) -> dict:
     save_json(result_file, data)
     update_manifest(build_manifest_entry(data, entry_date=date.today().isoformat()))
     export_static_assets()
-    publish_session_to_cloud(
-        video_id,
-        data,
-        result_file,
-        PUBLIC_AUDIO_DIR / f"{video_id}.mp3",
-        PUBLIC_VIDEO_DIR / f"{video_id}.mp4",
-    )
     set_job_status(job_id, "done", "Stems ready", done=True)
     return data
-
-
-def publish_folders_to_cloud() -> None:
-    if os.environ.get("R2_AUTO_PUBLISH") != "1":
-        return
-    config = get_r2_config()
-    if config is None or not FOLDERS_FILE.exists():
-        return
-    try:
-        upload_folders(config, FOLDERS_FILE)
-    except Exception:
-        if config.required:
-            raise
-
-
-def sync_cloud_library(job_id: str = "cloud:sync") -> dict:
-    config = get_r2_config()
-    if config is None:
-        raise RuntimeError("R2_ENABLED=1 と R2接続設定が必要です")
-
-    set_job_status(job_id, "exporting", "公開ライブラリを準備しています")
-    result = sync_cloud_incremental(
-        config,
-        progress=lambda message: set_job_status(job_id, "uploading", message),
-        check_canceled=lambda: raise_if_job_canceled(job_id),
-    )
-    return result
-
-
-def save_bpm_correction(video_id: str, factor: float) -> dict:
-    if factor <= 0:
-        raise ValueError("BPM補正係数が不正です")
-
-    result_file = DATA_RESULTS_DIR / f"{video_id}.json"
-    if not result_file.exists():
-        raise ValueError("解析データが見つかりません")
-
-    data = json.loads(result_file.read_text(encoding="utf-8"))
-    adjusted = attach_session_assets(apply_bpm_factor_to_result(data, factor))
-    save_json(result_file, adjusted)
-    update_manifest(build_manifest_entry(adjusted, entry_date=date.today().isoformat()))
-    export_static_assets()
-    publish_session_to_cloud(
-        video_id,
-        adjusted,
-        result_file,
-        PUBLIC_AUDIO_DIR / f"{video_id}.mp3",
-        PUBLIC_VIDEO_DIR / f"{video_id}.mp4",
-    )
-    return adjusted
 
 
 def replace_manifest_entry_preserving_order(entry: dict) -> None:
@@ -1686,21 +1530,6 @@ def rename_result(video_id: str, title: str) -> dict:
     entry_date = next((item.get("date") for item in load_manifest() if item.get("id") == video_id), date.today().isoformat())
     replace_manifest_entry_preserving_order(build_manifest_entry(renamed, entry_date=entry_date))
     export_static_assets()
-    config = get_r2_config() if os.environ.get("R2_AUTO_PUBLISH") == "1" else None
-    if config is not None:
-        cloud_assets = build_r2_session_assets(video_id, config)
-        if cloud_assets:
-            renamed["assets"] = {**renamed.get("assets", {}), **cloud_assets}
-            save_json(result_file, renamed)
-            replace_manifest_entry_preserving_order(build_manifest_entry(renamed, entry_date=entry_date))
-            export_static_assets()
-        try:
-            upload_file(config, result_file, f"{config.prefix}/{video_id}/session.json")
-            upload_manifest(config, MANIFEST_FILE)
-            upload_folders(config, FOLDERS_FILE)
-        except Exception:
-            if config.required:
-                raise
     return renamed
 
 
@@ -1857,13 +1686,6 @@ def delete_results(video_ids: list[str]) -> list[str]:
                 ]
                 save_json(FOLDERS_FILE, folders)
         export_static_assets()
-        record_session_deletions(ids, path=DEVICE_SYNC_STATE_FILE)
-
-        config = get_r2_config() if os.environ.get("R2_AUTO_PUBLISH") == "1" else None
-        if config is not None:
-            delete_session_assets(ids, config)
-            upload_manifest(config, MANIFEST_FILE)
-            upload_folders(config, FOLDERS_FILE)
     return ids
 
 

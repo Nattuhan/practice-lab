@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, dialog, ipcMain, safeStorage, screen, shell } = require("electron");
+const { app, BrowserWindow, Menu, dialog, ipcMain, screen, shell } = require("electron");
 const { autoUpdater } = require("electron-updater");
 const fs = require("fs");
 const net = require("net");
@@ -6,12 +6,6 @@ const path = require("path");
 const os = require("os");
 const { spawn, spawnSync } = require("child_process");
 const { randomBytes } = require("crypto");
-const {
-  MAX_FILE_BYTES: MAX_CONNECTION_FILE_BYTES,
-  createConnectionFile,
-  openConnectionFile,
-} = require("./cloud-connection-transfer.cjs");
-const { cloudSettingsFromLegacyEnv, parseEnv, stripLegacyR2Settings } = require("./legacy-cloud-settings.cjs");
 const { sanitizePlayerSettings } = require("./player-settings.cjs");
 const { RELEASES_LATEST_URL, getUpdateMode, hasDeveloperIdSignature } = require("./update-policy.cjs");
 const { analysisEnvironment, sanitizeAnalysisMode } = require("./analysis-settings.cjs");
@@ -20,7 +14,6 @@ const {
   isSharedDataDevelopmentBuild,
   normalMacDataDirectory,
 } = require("./development-build.cjs");
-const { createDesktopSecretsStore } = require("./desktop-secrets.cjs");
 const { appendPlaybackEvent } = require("./playback-diagnostics.cjs");
 
 const { createAudioOutputReader } = require("./audio-output.cjs");
@@ -41,26 +34,9 @@ let updateDownloaded = false;
 let dataLock = null;
 let normalAppWatch = null;
 const desktopToken = randomBytes(32).toString("hex");
-const selectedConnectionFiles = new Map();
-
-const defaultDesktopSettings = Object.freeze({
-  autoUpdate: true,
-  analysisMode: "cpu",
-  cloud: {
-    enabled: false,
-    bucket: "",
-    accountId: "",
-    endpointUrl: "",
-    publicBaseUrl: "",
-    prefix: "sessions",
-    accessKeyId: "",
-  },
-});
 
 const settingsFile = () => path.join(app.getPath("userData"), "settings.json");
-const secretsFile = () => path.join(app.getPath("userData"), "secrets.bin");
 const playerSettingsFile = () => path.join(app.getPath("userData"), "player-settings.json");
-const desktopSecretsStore = createDesktopSecretsStore({ safeStorage, fs, filePath: secretsFile });
 const isDevelopmentBuild = () => sharedDataDevelopmentBuild;
 const desktopProductName = () => isDevelopmentBuild() ? "PracticeLab Dev" : "PracticeLab";
 const dataDirectory = () => isDevelopmentBuild()
@@ -87,7 +63,6 @@ function readDesktopSettings() {
   return {
     autoUpdate: saved.autoUpdate !== false,
     analysisMode: sanitizeAnalysisMode(saved.analysisMode, process.platform),
-    cloud: { ...defaultDesktopSettings.cloud, ...(saved.cloud || {}) },
   };
 }
 
@@ -114,13 +89,10 @@ function writePlayerSettings(input) {
   return settings;
 }
 
-const readDesktopSecrets = () => desktopSecretsStore.read();
-
 function settingsForRenderer() {
   const settings = readDesktopSettings();
   return {
     ...settings,
-    cloud: { ...settings.cloud, hasSecret: desktopSecretsStore.hasStored() },
     dataPath: displayedDataPath(),
     productName: desktopProductName(),
     version: app.getVersion(),
@@ -131,93 +103,16 @@ function settingsForRenderer() {
 }
 
 function writeDesktopSettings(input = {}) {
-  const current = readDesktopSettings();
-  const cloudInput = input.cloud || {};
-  const cloud = {
-    ...current.cloud,
-    enabled: !!cloudInput.enabled,
-    bucket: String(cloudInput.bucket || "").trim(),
-    accountId: String(cloudInput.accountId || "").trim(),
-    endpointUrl: String(cloudInput.endpointUrl || "").trim(),
-    publicBaseUrl: String(cloudInput.publicBaseUrl || "").trim().replace(/\/$/, ""),
-    prefix: String(cloudInput.prefix || "sessions").trim().replace(/^\/+|\/+$/g, "") || "sessions",
-    accessKeyId: String(cloudInput.accessKeyId || "").trim(),
-  };
-  if (cloud.enabled && (!cloud.bucket || (!cloud.accountId && !cloud.endpointUrl) || !cloud.accessKeyId)) {
-    throw new Error("R2のバケット、アカウントIDまたはエンドポイント、アクセスキーIDを入力してください");
-  }
-  if (cloud.enabled && !String(cloudInput.secretAccessKey || "") && !desktopSecretsStore.hasStored()) {
-    throw new Error("R2のシークレットアクセスキーを入力してください");
-  }
+  const previous = readDesktopSettings();
   const settings = {
-    autoUpdate: input.autoUpdate !== false,
-    analysisMode: sanitizeAnalysisMode(input.analysisMode, process.platform),
-    cloud,
+    autoUpdate: input.autoUpdate !== undefined ? input.autoUpdate !== false : previous.autoUpdate,
+    analysisMode: input.analysisMode !== undefined
+      ? sanitizeAnalysisMode(input.analysisMode, process.platform)
+      : previous.analysisMode,
   };
   fs.writeFileSync(settingsFile(), JSON.stringify(settings, null, 2), "utf8");
-
-  const nextSecret = String(cloudInput.secretAccessKey || "");
-  if (nextSecret) {
-    desktopSecretsStore.write({ r2SecretAccessKey: nextSecret });
-  } else if (!cloud.enabled && fs.existsSync(secretsFile())) {
-    desktopSecretsStore.clear();
-  }
-  return settingsForRenderer();
-}
-
-function cloudSettingsMatchLegacy(settings, secrets, legacy) {
-  const cloud = settings.cloud || {};
-  return cloud.enabled
-    && cloud.bucket === legacy.bucket
-    && cloud.accountId === legacy.accountId
-    && cloud.endpointUrl === legacy.endpointUrl
-    && cloud.publicBaseUrl === legacy.publicBaseUrl
-    && cloud.prefix === legacy.prefix
-    && cloud.accessKeyId === legacy.accessKeyId
-    && secrets.r2SecretAccessKey === legacy.secretAccessKey;
-}
-
-function removeMigratedR2Values(legacyFile, sourceText) {
-  const cleaned = stripLegacyR2Settings(sourceText);
-  if (cleaned.trim()) fs.writeFileSync(legacyFile, cleaned, "utf8");
-  else fs.rmSync(legacyFile);
-}
-
-function migrateLegacyCloudSettings() {
-  const legacyFile = path.join(app.getPath("userData"), ".env.local");
-  if (!fs.existsSync(legacyFile)) return false;
-  const sourceText = fs.readFileSync(legacyFile, "utf8");
-  const legacy = cloudSettingsFromLegacyEnv(parseEnv(sourceText));
-  if (!legacy) return false;
-
-  let settings = readDesktopSettings();
-  let secrets = readDesktopSecrets();
-  const hasCurrentCloudSettings = settings.cloud.enabled
-    || settings.cloud.bucket
-    || settings.cloud.accountId
-    || settings.cloud.endpointUrl
-    || settings.cloud.accessKeyId
-    || secrets.r2SecretAccessKey;
-
-  if (hasCurrentCloudSettings) {
-    if (cloudSettingsMatchLegacy(settings, secrets, legacy)) {
-      removeMigratedR2Values(legacyFile, sourceText);
-      return true;
-    }
-    return false;
-  }
-
-  writeDesktopSettings({
-    autoUpdate: settings.autoUpdate,
-    cloud: legacy,
-  });
-  settings = readDesktopSettings();
-  secrets = readDesktopSecrets();
-  if (!cloudSettingsMatchLegacy(settings, secrets, legacy)) {
-    throw new Error("旧R2設定を暗号化設定へ移行できませんでした");
-  }
-  removeMigratedR2Values(legacyFile, sourceText);
-  return true;
+  const analysisModeChanged = settings.analysisMode !== previous.analysisMode;
+  return { saved: settingsForRenderer(), analysisModeChanged };
 }
 
 if (process.platform === "win32") {
@@ -294,13 +189,11 @@ async function waitForBackend(url, child, instanceId) {
   throw lastError || new Error("PracticeLabの起動がタイムアウトしました");
 }
 
-async function startBackend({ cloudSecret = "" } = {}) {
+async function startBackend() {
   const runtime = pathsForRuntime();
   const appHome = app.getPath("userData");
   const runtimeBin = runtime.binDir ? `${runtime.binDir}${path.delimiter}` : "";
   const desktopSettings = readDesktopSettings();
-  const cloud = desktopSettings.cloud;
-  const cloudEnabled = cloud.enabled && !!cloudSecret;
   const analysis = analysisEnvironment(desktopSettings.analysisMode, process.platform);
   let lastError = null;
   for (let startAttempt = 1; startAttempt <= 4; startAttempt += 1) {
@@ -340,14 +233,6 @@ async function startBackend({ cloudSecret = "" } = {}) {
       STEM_TIMEOUT_SECONDS: "3600",
       STEM_NO_OUTPUT_TIMEOUT_SECONDS: "600",
       PRACTICE_LAB_SKIP_ENV_FILE: "1",
-      R2_ENABLED: cloudEnabled ? "1" : "0",
-      R2_BUCKET: cloud.bucket,
-      CLOUDFLARE_ACCOUNT_ID: cloud.accountId,
-      R2_ENDPOINT_URL: cloud.endpointUrl,
-      R2_PUBLIC_BASE_URL: cloud.publicBaseUrl,
-      R2_PREFIX: cloud.prefix,
-      R2_ACCESS_KEY_ID: cloud.accessKeyId,
-      R2_SECRET_ACCESS_KEY: cloudSecret,
     };
     const child = spawn(runtime.executable, runtime.args, {
       cwd: runtime.resourceDir,
@@ -384,17 +269,17 @@ async function startBackend({ cloudSecret = "" } = {}) {
   throw lastError || new Error("PracticeLabのバックエンドを起動できませんでした");
 }
 
-async function restartBackend(options = {}) {
+async function restartBackend() {
   const previous = backend;
   backend = null;
   if (previous && previous.exitCode === null) {
-    previous.kill();
+    previous.kill("SIGTERM");
     await new Promise(resolve => {
       previous.once("exit", resolve);
       setTimeout(resolve, 2000);
     });
   }
-  const url = await startBackend(options);
+  const url = await startBackend();
   await mainWindow?.loadURL(url);
 }
 
@@ -547,7 +432,7 @@ async function createWindow() {
     minWidth: 1024,
     minHeight: 700,
     show: false,
-    backgroundColor: "#111827",
+    backgroundColor: "#141414",
     webPreferences: {
       // Audio beat reservations must continue while the window is hidden or minimized.
       backgroundThrottling: false,
@@ -628,11 +513,6 @@ ipcMain.on("desktop:log-playback-event", (event, payload) => {
 });
 ipcMain.handle("desktop:get-settings", event => {
   requireTrustedIpc(event);
-  try {
-    migrateLegacyCloudSettings();
-  } catch (error) {
-    writeBackendLog(`Legacy R2 settings migration failed: ${error.message}\n`);
-  }
   return settingsForRenderer();
 });
 ipcMain.handle("desktop:clear-cache", async event => {
@@ -645,108 +525,13 @@ ipcMain.handle("desktop:clear-cache", async event => {
 });
 ipcMain.handle("desktop:save-settings", (event, payload) => {
   requireTrustedIpc(event);
-  const saved = writeDesktopSettings(payload);
-  const cloudSecret = payload?.activateCloud && saved.cloud.enabled
-    ? readDesktopSecrets().r2SecretAccessKey || ""
-    : "";
-  setTimeout(() => restartBackend({ cloudSecret }).catch(error => {
-    dialog.showErrorBox("設定を反映できませんでした", error.stack || error.message);
-  }), 350);
-  return saved;
-});
-ipcMain.handle("desktop:export-cloud-connection", async event => {
-  requireTrustedIpc(event);
-  const settings = readDesktopSettings();
-  const secret = readDesktopSecrets().r2SecretAccessKey;
-  if (!settings.cloud.enabled || !secret) throw new Error("先に有効なクラウド連携設定を保存してください");
-  const selected = await dialog.showSaveDialog(mainWindow, {
-    title: "別の端末用の接続ファイルを保存",
-    defaultPath: path.join(app.getPath("documents"), "PracticeLab-connection.practicelab-link"),
-    filters: [
-      { name: "PracticeLab接続ファイル", extensions: ["practicelab-link"] },
-    ],
-  });
-  if (selected.canceled || !selected.filePath) return { canceled: true };
-  const filePath = selected.filePath.toLowerCase().endsWith(".practicelab-link")
-    ? selected.filePath
-    : `${selected.filePath}.practicelab-link`;
-  if (filePath !== selected.filePath && fs.existsSync(filePath)) {
-    throw new Error("同名の接続ファイルがあります。別の名前を指定してください");
+  const { saved, analysisModeChanged } = writeDesktopSettings(payload);
+  if (analysisModeChanged) {
+    setTimeout(() => restartBackend().catch(error => {
+      dialog.showErrorBox("設定を反映できませんでした", error.stack || error.message);
+    }), 350);
   }
-  const exported = createConnectionFile({ ...settings.cloud, secretAccessKey: secret });
-  fs.writeFileSync(filePath, exported.contents, { encoding: "utf8", mode: 0o600 });
-  try {
-    fs.chmodSync(filePath, 0o600);
-  } catch {}
-  return {
-    canceled: false,
-    fileName: path.basename(filePath),
-    code: exported.code,
-  };
-});
-ipcMain.handle("desktop:choose-cloud-connection", async event => {
-  requireTrustedIpc(event);
-  const selected = await dialog.showOpenDialog(mainWindow, {
-    title: "PracticeLab接続ファイルを選択",
-    properties: ["openFile"],
-    filters: [
-      { name: "PracticeLab接続ファイル", extensions: ["practicelab-link"] },
-    ],
-  });
-  if (selected.canceled || selected.filePaths.length !== 1) return { canceled: true };
-  const filePath = selected.filePaths[0];
-  if (!filePath.toLowerCase().endsWith(".practicelab-link")) throw new Error("PracticeLab接続ファイルを選択してください");
-  const stat = fs.statSync(filePath);
-  if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_CONNECTION_FILE_BYTES) {
-    throw new Error("接続ファイルのサイズが正しくありません");
-  }
-  const now = Date.now();
-  for (const [id, item] of selectedConnectionFiles) {
-    if (item.expiresAt <= now) selectedConnectionFiles.delete(id);
-  }
-  const selectionId = randomBytes(24).toString("hex");
-  selectedConnectionFiles.set(selectionId, { filePath, expiresAt: now + 10 * 60 * 1000 });
-  return { canceled: false, selectionId, fileName: path.basename(filePath) };
-});
-ipcMain.handle("desktop:import-cloud-connection", (event, payload = {}) => {
-  requireTrustedIpc(event);
-  const selectionId = String(payload.selectionId || "");
-  const selected = selectedConnectionFiles.get(selectionId);
-  if (!selected || selected.expiresAt <= Date.now()) {
-    selectedConnectionFiles.delete(selectionId);
-    throw new Error("接続ファイルをもう一度選択してください");
-  }
-  const contents = fs.readFileSync(selected.filePath, "utf8");
-  const cloud = openConnectionFile(contents, payload.code);
-  selectedConnectionFiles.delete(selectionId);
-  const saved = writeDesktopSettings({
-    autoUpdate: readDesktopSettings().autoUpdate,
-    cloud,
-  });
-  const cloudSecret = readDesktopSecrets().r2SecretAccessKey || "";
-  setTimeout(() => restartBackend({ cloudSecret }).catch(error => {
-    dialog.showErrorBox("設定を反映できませんでした", error.stack || error.message);
-  }), 350);
-  return saved;
-});
-ipcMain.handle("desktop:prepare-cloud", async event => {
-  requireTrustedIpc(event);
-  const settings = readDesktopSettings();
-  if (!settings.cloud.enabled) return { configured: false };
-  const cloudSecret = readDesktopSecrets().r2SecretAccessKey || "";
-  if (!cloudSecret) throw new Error("クラウド連携の秘密鍵を確認できません。設定を保存し直してください");
-  const response = await fetch(`${backendUrl}/desktop/cloud-config`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Practice-Lab-Desktop-Token": desktopToken,
-    },
-    body: JSON.stringify({ ...settings.cloud, secretAccessKey: cloudSecret }),
-    signal: AbortSignal.timeout(5000),
-  });
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(result.detail || "クラウド設定を反映できませんでした");
-  return result;
+  return { ...saved, restarting: analysisModeChanged };
 });
 ipcMain.handle("desktop:open-data-folder", event => {
   requireTrustedIpc(event);
@@ -849,6 +634,6 @@ if (!hasLock) {
 app.on("window-all-closed", () => app.quit());
 app.on("before-quit", () => {
   if (normalAppWatch) clearInterval(normalAppWatch);
-  if (backend && backend.exitCode === null) backend.kill();
+  if (backend && backend.exitCode === null) backend.kill("SIGTERM");
   releaseDataLock();
 });

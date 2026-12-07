@@ -2,7 +2,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from practice_lab.source_media import extract_video_id, get_thumbnail_url
+from practice_lab.source_media import extract_video_id, get_thumbnail_url, get_video_metadata
 from practice_lab.storage import build_manifest_entry
 
 
@@ -13,6 +13,9 @@ class YoutubeMusicTests(unittest.TestCase):
             'https://www.youtube.com/watch?v=TXO9p00KY2o',
             'https://m.youtube.com/watch?v=TXO9p00KY2o',
             'https://youtu.be/TXO9p00KY2o',
+            'https://www.youtube.com/shorts/TXO9p00KY2o',
+            'https://www.youtube.com/live/TXO9p00KY2o?feature=share',
+            'https://www.youtube.com/embed/TXO9p00KY2o',
         ):
             with self.subTest(url=url):
                 self.assertEqual(extract_video_id(url), 'TXO9p00KY2o')
@@ -34,3 +37,12 @@ class YoutubeMusicTests(unittest.TestCase):
                 self.assertIsNone(get_thumbnail_url('https://music.youtube.com/watch?v=example'))
         with patch('practice_lab.source_media.run_yt_dlp', side_effect=subprocess.TimeoutExpired([], 10)):
             self.assertIsNone(get_thumbnail_url('https://music.youtube.com/watch?v=example'))
+
+    def test_video_metadata_fetches_title_and_thumbnail_in_one_call(self):
+        url = 'https://www.youtube.com/watch?v=example'
+        output = 'My Song\nhttps://i.ytimg.com/vi/example/hqdefault.jpg\n'
+        with patch('practice_lab.source_media.run_yt_dlp', return_value=subprocess.CompletedProcess([], 0, output, '')) as run:
+            title, thumb = get_video_metadata(url, 'example')
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(title, 'My Song')
+        self.assertEqual(thumb, 'https://i.ytimg.com/vi/example/hqdefault.jpg')

@@ -100,8 +100,7 @@ class AnalysisRangeTests(unittest.TestCase):
             }
             with (
                 patch.multiple(services, **paths),
-                patch.object(services, "get_title", return_value="Demo"),
-                patch.object(services, "get_thumbnail_url", return_value="https://i.ytimg.com/vi/abc123/hqdefault.jpg"),
+                patch.object(services, "get_video_metadata", return_value=("Demo", "https://i.ytimg.com/vi/abc123/hqdefault.jpg")),
                 patch.object(services, "download_video", side_effect=fake_download) as download_video,
                 patch.object(services, "extract_wav_from_video", side_effect=fake_trim) as extract_audio,
                 patch.object(services, "trim_audio_range", side_effect=fake_trim) as trim_audio,
@@ -111,7 +110,6 @@ class AnalysisRangeTests(unittest.TestCase):
                 patch.object(services, "run_analyzer", return_value=analysis) as analyzer,
                 patch.object(services, "update_manifest"),
                 patch.object(services, "export_static_assets"),
-                patch.object(services, "publish_session_to_cloud"),
                 patch.object(services, "set_job_status"),
             ):
                 result = services.analyze_url(

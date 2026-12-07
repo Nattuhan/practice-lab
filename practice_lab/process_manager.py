@@ -54,6 +54,14 @@ def running_process(job_id: str) -> subprocess.Popen | None:
         return _RUNNING.get(job_id)
 
 
+def terminate_all_processes(*, grace_seconds: float = 3) -> None:
+    with _LOCK:
+        processes = list(_RUNNING.values())
+        _RUNNING.clear()
+    for process in processes:
+        terminate_process(process, grace_seconds=grace_seconds)
+
+
 def terminate_process(process: subprocess.Popen, *, grace_seconds: float = 5) -> None:
     if process.poll() is not None:
         return

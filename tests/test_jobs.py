@@ -15,12 +15,12 @@ class JobRecoveryApiTests(unittest.TestCase):
                 "id": self.job_id,
                 "stage": "interrupted",
                 "message": "Application restarted; resume when ready",
-                "description": "Queued cloud sync",
-                "kind": "cloud-sync",
+                "description": "Queued stem separation",
+                "kind": "stems",
                 "done": True,
                 "interrupted": True,
                 "resumable": True,
-                "spec": {"type": "cloud_sync", "jobId": self.job_id},
+                "spec": {"type": "stems", "jobId": self.job_id, "videoId": "song-1"},
             }
 
     def tearDown(self):
@@ -38,12 +38,12 @@ class JobRecoveryApiTests(unittest.TestCase):
         with patch.object(
             app_module,
             "submit_job_spec",
-            return_value={"jobId": self.job_id, "stage": "queued", "message": "Queued cloud sync"},
+            return_value={"jobId": self.job_id, "stage": "queued", "message": "Queued stem separation"},
         ) as submit:
             response = client.post(f"/jobs/{self.job_id}/resume")
 
         self.assertEqual(response.status_code, 200)
-        submit.assert_called_once_with({"type": "cloud_sync", "jobId": self.job_id})
+        submit.assert_called_once_with({"type": "stems", "jobId": self.job_id, "videoId": "song-1"})
 
     def test_cancels_interrupted_job_permanently(self):
         client = TestClient(app_module.create_app())

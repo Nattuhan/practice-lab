@@ -1,15 +1,23 @@
 from __future__ import annotations
 
+import atexit
 import importlib
 import multiprocessing
 import os
 import runpy
+import signal
 import sys
 from pathlib import Path
 
 import uvicorn
 
+if not getattr(sys, "frozen", False):
+    _repo_root = str(Path(__file__).resolve().parent.parent)
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+
 from practice_lab.app import create_app
+from practice_lab.process_manager import terminate_all_processes
 
 
 MEDIA_FROZEN_RUNTIME_MODULES = (
@@ -33,10 +41,30 @@ MACOS_ANALYSIS_RUNTIME_MODULES = (
 )
 
 
+def _install_shutdown_hooks() -> None:
+    atexit.register(terminate_all_processes)
+
+    def _handle_signal(signum, _frame):
+        terminate_all_processes()
+        raise SystemExit(128 + signum)
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _handle_signal)
+            except (OSError, ValueError):
+                pass
+
+
 def main() -> None:
+    _install_shutdown_hooks()
     host = os.environ.get("PRACTICE_LAB_HOST", "127.0.0.1")
     port = int(os.environ.get("PRACTICE_LAB_PORT", "8000"))
-    uvicorn.run(create_app(), host=host, port=port, log_level="info", access_log=False)
+    try:
+        uvicorn.run(create_app(), host=host, port=port, log_level="info", access_log=False)
+    finally:
+        terminate_all_processes()
 
 
 def check_frozen_runtime(profile: str) -> None:

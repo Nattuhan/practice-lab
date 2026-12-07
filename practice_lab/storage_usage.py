@@ -256,7 +256,7 @@ def cleanup_storage(categories: list[str]) -> dict:
             continue
         category = allowed[key]
         for path in category.paths:
-            protected = {"uploads", "stem-exports", "r2-sync-cache.json"} if key == "work" else set()
+            protected = {"uploads", "stem-exports"} if key == "work" else set()
             size, files = _clear_directory(path, protected_names=protected)
             removed_bytes += size
             removed_files += files
