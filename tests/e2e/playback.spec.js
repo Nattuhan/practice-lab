@@ -97,19 +97,23 @@ test('3・4から始まる曲の前の空白にも1・2のクリックと読み�
   const actual = await page.evaluate(async () => {
     const bytes = await window.__alignedBlob.arrayBuffer(), view = new DataView(bytes);
     const channels = view.getUint16(22, true), rate = view.getUint32(24, true);
-    const pcm = new Float32Array(bytes, 44);
-    return { rate, pulses: [2, 2.5, 3, 3.5, 4, 4.5].map(time => {
+    const formatTag = view.getUint16(20, true), bitsPerSample = view.getUint16(34, true);
+    const pcm = new Int16Array(bytes, 44);
+    return { formatTag, bitsPerSample, channels, rate, pulses: [2, 2.5, 3, 3.5, 4, 4.5].map(time => {
       const start = Math.round(time * rate);
-      const voice = Array.from({ length: 100 }, (_, i) => pcm[(start + i + 100) * channels + channels - 1]);
-      const tick = Array.from({ length: 400 }, (_, i) => pcm[(start + i) * channels + channels - 2]);
-      return { voice, tickPeak: Math.max(...tick.map(Math.abs)), music: pcm[(start + 200) * channels] };
+      const tick = Array.from({ length: 400 }, (_, i) => Math.abs(pcm[(start + i) * channels + channels - 1]) / 32767);
+      return { tickPeak: Math.max(...tick), music: pcm[(start + 200) * channels] };
     }) };
   });
-  const voices = countVoiceSamples(actual.rate);
+  expect(actual.formatTag).toBe(1);
+  expect(actual.bitsPerSample).toBe(16);
+  expect(actual.channels).toBe(11);
   for (const [index, count] of [1, 2, 3, 4, 1, 2].entries()) {
-    const anchor = countVoiceBeatAnchor(count, actual.rate);
-    expect(actual.pulses[index].voice).toEqual([...voices[count].slice(anchor + 100, anchor + 200)]);
-    expect(actual.pulses[index].tickPeak).toBeGreaterThan(.01);
+    if (count === 1) expect(actual.pulses[index].tickPeak).toBeGreaterThan(.8);
+    else {
+      expect(actual.pulses[index].tickPeak).toBeGreaterThan(.3);
+      expect(actual.pulses[index].tickPeak).toBeLessThan(.65);
+    }
     expect(actual.pulses[index].music).toBe(0);
   }
 });
@@ -149,16 +153,18 @@ test('最初の検出拍より前に歌声が入る曲も、歌い出す前か�
   await expect.poll(() => page.evaluate(() => !!window.__alignedBlob)).toBe(true);
   const actual = await page.evaluate(async () => {
     const bytes = await window.__alignedBlob.arrayBuffer(), view = new DataView(bytes);
-    const channels = view.getUint16(22, true), rate = view.getUint32(24, true), pcm = new Float32Array(bytes, 44);
-    return { rate, voices: [4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8].map(time => {
+    const channels = view.getUint16(22, true), rate = view.getUint32(24, true), pcm = new Int16Array(bytes, 44);
+    return { rate, peaks: [4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8].map(time => {
       const start = Math.round(time * rate);
-      return Array.from({ length: 100 }, (_, i) => pcm[(start + i + 100) * channels + channels - 1]);
+      return Math.max(...Array.from({ length: 400 }, (_, i) => Math.abs(pcm[(start + i) * channels + channels - 1]) / 32767));
     }) };
   });
-  const voices = countVoiceSamples(actual.rate);
   for (const [index, count] of [1,2,3,4,1,2,3,4,1].entries()) {
-    const anchor = countVoiceBeatAnchor(count, actual.rate);
-    expect(actual.voices[index]).toEqual([...voices[count].slice(anchor + 100, anchor + 200)]);
+    if (count === 1) expect(actual.peaks[index]).toBeGreaterThan(.8);
+    else {
+      expect(actual.peaks[index]).toBeGreaterThan(.3);
+      expect(actual.peaks[index]).toBeLessThan(.65);
+    }
   }
   await page.locator('#btn-metro').click();
   await page.locator('#btn-play').click();

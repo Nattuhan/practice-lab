@@ -10,6 +10,8 @@ const PLAYER_SETTING_KEYS = new Set([
   "bluetoothSync",
   "loop",
   "metro",
+  "countIn",
+  "speedTrainer",
   "autoNext",
   "sidebarFolders",
   "sidebarFolderCollapsed",

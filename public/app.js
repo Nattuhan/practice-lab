@@ -537,6 +537,27 @@ var Trash2 = [
   ]
 ];
 
+// node_modules/lucide/dist/esm/icons/trending-up.js
+var TrendingUp = [
+  "svg",
+  defaultAttributes,
+  [
+    ["polyline", { points: "22 7 13.5 15.5 8.5 10.5 2 17" }],
+    ["polyline", { points: "16 7 22 7 22 13" }]
+  ]
+];
+
+// node_modules/lucide/dist/esm/icons/triangle-alert.js
+var TriangleAlert = [
+  "svg",
+  defaultAttributes,
+  [
+    ["path", { d: "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" }],
+    ["path", { d: "M12 9v4" }],
+    ["path", { d: "M12 17h.01" }]
+  ]
+];
+
 // node_modules/lucide/dist/esm/icons/upload.js
 var Upload = [
   "svg",
@@ -2307,6 +2328,7 @@ var d2 = class _d extends e2 {
 
 // frontend/src/vendor.js
 var icons = {
+  AlertTriangle: TriangleAlert,
   Bluetooth,
   AudioWaveform,
   ChevronUp,
@@ -2333,6 +2355,7 @@ var icons = {
   Square,
   Timer,
   Trash2,
+  TrendingUp,
   Upload,
   Volume2,
   VolumeX,
@@ -2491,8 +2514,44 @@ var shouldRestartLoop = (time, range) => {
   if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return false;
   return time < start - LOOP_START_TOLERANCE_SECONDS || time >= end;
 };
+var nearestSortedValue = (values, target) => {
+  let left = 0;
+  let right = values.length - 1;
+  while (left < right) {
+    const mid = left + right >>> 1;
+    if (values[mid] < target) left = mid + 1;
+    else right = mid;
+  }
+  const hi = values[left];
+  if (left === 0) return hi;
+  const lo = values[left - 1];
+  return Math.abs(target - lo) <= Math.abs(hi - target) ? lo : hi;
+};
+var snapTimeToGrid = (time, beats, downbeats, { snapToBar = false, maxSnapSeconds = 2.5 } = {}) => {
+  const value = Number(time);
+  if (!Number.isFinite(value)) return time;
+  const grid = snapToBar && downbeats?.length ? downbeats : beats?.length ? beats : downbeats?.length ? downbeats : null;
+  if (!grid) return value;
+  const candidate = Number(nearestSortedValue(grid, value));
+  if (!Number.isFinite(candidate) || Math.abs(candidate - value) > maxSnapSeconds) return value;
+  return candidate;
+};
 
 // frontend/src/section-editor.js
+var splitSectionAtBar = (draft, index, splitBar) => {
+  const next = draft.map((section2) => ({ ...section2 }));
+  const section = next[index];
+  if (!section || section.startBar >= section.endBar) return next;
+  const target = Math.round(Number(splitBar));
+  const firstEnd = Number.isFinite(target) && target > section.startBar && target <= section.endBar ? target - 1 : Math.floor((section.startBar + section.endBar) / 2);
+  next.splice(
+    index,
+    1,
+    { ...section, endBar: firstEnd },
+    { ...section, startBar: firstEnd + 1 }
+  );
+  return next;
+};
 var mutateSectionDraft = (draft, index, action) => {
   const next = draft.map((section2) => ({ ...section2 }));
   const section = next[index];
@@ -2879,62 +2938,177 @@ var CLICK_PITCH_IDS = Object.freeze(["low", "standard", "high"]);
 var normalizeClickPitch = (value) => CLICK_PITCH_IDS.includes(value) ? value : DEFAULT_CLICK_PITCH;
 var CLICK_SOURCE_GAIN = 1.2;
 var clickRendererWorkletSource = `
-const CLICK_SOUNDS = new Set(${JSON.stringify(["classic", "wood", "hihat"])});
+const CLICK_SOUNDS = new Set(${JSON.stringify(["classic", "wood", "hihat", "voice"])});
 const CLICK_PITCHES = ${JSON.stringify({ low: 1200, standard: 1800, high: 2400 })};
 class ClickRendererProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this.voiceFrame = -1;
+    this.activeIsDownbeat = false;
+    this.activeVoiceWave = null;
+    this.activeVoiceOffset = 0;
+    this.activeVoicePos = 0;
     this.refractoryFrames = Math.round(sampleRate * 0.1);
     this.refractoryRemaining = 0;
+    this.pendingProbeFrames = 0;
+    this.pendingProbePeak = 0;
     this.clickSound = '${DEFAULT_CLICK_SOUND}';
     this.clickPitch = '${DEFAULT_CLICK_PITCH}';
+    this.playbackRate = 1;
     this.noiseState = 1;
     this.previousNoise = 0;
+    this.beats = [];
+    this.counts = [];
+    this.voiceSamples = {};
+    this.voiceAnchors = {};
+    this.lastMediaTime = 0;
+    this.lastMediaClock = 0;
+    this.mediaPlaying = false;
     this.port.onmessage = ({ data }) => {
-      const rate = Number(data?.playbackRate);
+      if (!data) return;
+      const rate = Number(data.playbackRate);
       if (rate > 0) {
+        this.playbackRate = rate;
         // The embedded marker is 55ms long. Pitch preservation can split that
         // marker while stretching it, so cover its full scaled span plus 20ms.
         this.refractoryFrames = Math.round(sampleRate * 0.075 / rate);
       }
-      if (CLICK_SOUNDS.has(data?.clickSound)) this.clickSound = data.clickSound;
-      if (Object.hasOwn(CLICK_PITCHES, data?.clickPitch)) this.clickPitch = data.clickPitch;
+      if (CLICK_SOUNDS.has(data.clickSound)) this.clickSound = data.clickSound;
+      if (Object.hasOwn(CLICK_PITCHES, data.clickPitch)) this.clickPitch = data.clickPitch;
+      if (Array.isArray(data.beats)) this.beats = data.beats;
+      if (Array.isArray(data.counts)) this.counts = data.counts;
+      if (data.voiceSamples && typeof data.voiceSamples === 'object') this.voiceSamples = data.voiceSamples;
+      if (data.voiceAnchors && typeof data.voiceAnchors === 'object') this.voiceAnchors = data.voiceAnchors;
+      if (Number.isFinite(data.mediaTime)) {
+        this.lastMediaTime = data.mediaTime;
+        this.lastMediaClock = currentTime;
+      }
+      if (typeof data.mediaPlaying === 'boolean') {
+        this.mediaPlaying = data.mediaPlaying;
+        if (!this.mediaPlaying) {
+          this.activeVoiceWave = null;
+          this.voiceFrame = -1;
+          this.pendingProbeFrames = 0;
+        }
+      }
+      if (data.stop) {
+        this.activeVoiceWave = null;
+        this.voiceFrame = -1;
+        this.pendingProbeFrames = 0;
+        this.refractoryRemaining = 0;
+      }
+      if (data.triggerManual) {
+        const { isDownbeat = false, count = 1 } = data.triggerManual;
+        this._startSound(!!isDownbeat, Number(count) || 0);
+      }
     };
+  }
+
+  _estimatedMediaTime() {
+    if (!this.mediaPlaying) return this.lastMediaTime;
+    return this.lastMediaTime + Math.max(0, currentTime - this.lastMediaClock) * this.playbackRate;
+  }
+
+  _resolveBeatInfo(peakAmplitude) {
+    const mediaTime = this._estimatedMediaTime();
+    let bestIndex = -1;
+    let bestDist = Infinity;
+    for (let i = 0; i < this.beats.length; i++) {
+      const dist = Math.abs(this.beats[i] - mediaTime);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIndex = i;
+      }
+    }
+    const count = bestIndex >= 0 && bestDist < 0.35 ? (Number(this.counts[bestIndex]) || 0) : 0;
+    const isDownbeat = count > 0 ? count === 1 : peakAmplitude >= 0.65;
+    return { isDownbeat, count };
+  }
+
+  _startSound(isDownbeat, count) {
+    this.activeIsDownbeat = !!isDownbeat;
+    this.noiseState = 1;
+    this.previousNoise = 0;
+    if (this.clickSound === 'voice') {
+      const wave = count >= 1 && count <= 12 ? this.voiceSamples[count] : null;
+      if (wave && wave.length > 0) {
+        const anchor = Number(this.voiceAnchors[count]) || 0;
+        const leadSamples = Math.round(sampleRate * 0.018);
+        this.activeVoiceOffset = Math.max(0, Math.min(wave.length - 1, anchor - leadSamples));
+        this.activeVoiceWave = wave;
+        this.activeVoicePos = 0;
+        this.voiceFrame = -1;
+        return;
+      }
+      this.activeVoiceWave = null;
+      this.voiceFrame = -1;
+      return;
+    }
+    this.activeVoiceWave = null;
+    this.voiceFrame = 0;
   }
 
   process(inputs, outputs) {
     const marker = inputs[0]?.[0];
     const output = outputs[0]?.[0];
     if (!output) return true;
+    const probeWindow = Math.max(1, Math.round(sampleRate * 0.002));
     for (let i = 0; i < output.length; i++) {
       if (this.refractoryRemaining > 0) this.refractoryRemaining--;
-      if (this.refractoryRemaining === 0 && Math.abs(marker?.[i] ?? 0) >= 0.02) {
-        this.voiceFrame = 0;
+      const level = Math.abs(marker?.[i] ?? 0);
+      if (this.pendingProbeFrames > 0) {
+        if (level > this.pendingProbePeak) this.pendingProbePeak = level;
+        this.pendingProbeFrames--;
+        if (this.pendingProbeFrames === 0) {
+          const info = this._resolveBeatInfo(this.pendingProbePeak);
+          this._startSound(info.isDownbeat, info.count);
+        }
+      } else if (this.refractoryRemaining === 0 && level >= 0.02) {
         this.refractoryRemaining = this.refractoryFrames;
-        this.noiseState = 1;
-        this.previousNoise = 0;
+        this.pendingProbeFrames = probeWindow;
+        this.pendingProbePeak = level;
       }
+
+      if (this.activeVoiceWave) {
+        const idx = this.activeVoiceOffset + this.activeVoicePos;
+        if (idx >= this.activeVoiceWave.length) {
+          this.activeVoiceWave = null;
+          continue;
+        }
+        const fadeIn = Math.min(1, this.activeVoicePos / Math.max(1, sampleRate * 0.004));
+        const remaining = this.activeVoiceWave.length - idx;
+        const fadeOut = Math.min(1, remaining / Math.max(1, sampleRate * 0.006));
+        output[i] = Math.max(-1, Math.min(1, this.activeVoiceWave[idx] * fadeIn * fadeOut * ${CLICK_SOURCE_GAIN}));
+        this.activeVoicePos++;
+        continue;
+      }
+
       if (this.voiceFrame < 0) continue;
       const t = this.voiceFrame / sampleRate;
-      if (t >= 0.045) {
+      const accent = this.activeIsDownbeat;
+      const duration = this.clickSound === 'hihat' && accent ? 0.062 : 0.045;
+      if (t >= duration) {
         this.voiceFrame = -1;
         continue;
       }
       const attack = Math.min(1, t / 0.0015);
       let sample;
       if (this.clickSound === 'wood') {
-        const decay = Math.exp(-t / 0.012);
-        sample = (Math.sin(2 * Math.PI * 950 * t) * 0.72 + Math.sin(2 * Math.PI * 1450 * t) * 0.28) * attack * decay * 0.9;
+        const decay = Math.exp(-t / (accent ? 0.015 : 0.011));
+        const f1 = accent ? 1320 : 920;
+        const f2 = accent ? 1980 : 1400;
+        sample = (Math.sin(2 * Math.PI * f1 * t) * 0.72 + Math.sin(2 * Math.PI * f2 * t) * 0.28) * attack * decay * (accent ? 1.0 : 0.78);
       } else if (this.clickSound === 'hihat') {
-        const decay = Math.exp(-t / 0.006);
+        const decay = Math.exp(-t / (accent ? 0.016 : 0.0055));
         this.noiseState = (Math.imul(1664525, this.noiseState) + 1013904223) >>> 0;
         const noise = this.noiseState / 0x80000000 - 1;
-        sample = (noise - this.previousNoise) * attack * decay * 0.55;
+        sample = (noise - this.previousNoise) * attack * decay * (accent ? 0.72 : 0.48);
         this.previousNoise = noise;
       } else {
-        const decay = Math.exp(-t / 0.009);
-        sample = Math.sin(2 * Math.PI * CLICK_PITCHES[this.clickPitch] * t) * attack * decay * 0.9;
+        const decay = Math.exp(-t / (accent ? 0.011 : 0.0085));
+        const baseFreq = CLICK_PITCHES[this.clickPitch] || 1800;
+        const freq = accent ? baseFreq * 1.26 : baseFreq;
+        sample = Math.sin(2 * Math.PI * freq * t) * attack * decay * (accent ? 1.0 : 0.78);
       }
       // Raise the source level without changing the user's 0\u2013100 volume scale.
       output[i] = Math.max(-1, Math.min(1, sample * ${CLICK_SOURCE_GAIN}));
@@ -2962,11 +3136,15 @@ var clickWave = (sampleRate) => {
   }
   return wave;
 };
-var alignedWav = async (buffer, beats, { tracks = [], counts = [], voicePitch: voicePitch2 = "standard", signal, yieldTask = () => new Promise((resolve) => setTimeout(resolve, 0)) } = {}) => {
+var floatToInt16 = (value) => {
+  const clamped = value >= 1 ? 1 : value <= -1 ? -1 : value;
+  return clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+};
+var alignedWav = async (buffer, beats, { tracks = [], counts = [], signal, yieldTask = () => new Promise((resolve) => setTimeout(resolve, 0)) } = {}) => {
   const { sampleRate, length } = buffer;
   const buffers = [buffer, ...tracks];
   if (buffers.some((track) => track && track.sampleRate !== sampleRate)) throw new Error("\u30B5\u30F3\u30D7\u30EB\u30EC\u30FC\u30C8\u304C\u4E00\u81F4\u3057\u307E\u305B\u3093");
-  const channels = buffers.length * 2 + 2, bytesPerFrame = channels * 4;
+  const channels = buffers.length * 2 + 1, bytesPerFrame = channels * 2;
   const planes = buffers.flatMap((track) => track ? [track.getChannelData(0), track.getChannelData(Math.min(1, track.numberOfChannels - 1))] : [null, null]);
   const header = new Uint8Array(44);
   const view = new DataView(header.buffer);
@@ -2977,56 +3155,44 @@ var alignedWav = async (buffer, beats, { tracks = [], counts = [], voicePitch: v
   text(8, "WAVE");
   text(12, "fmt ");
   view.setUint32(16, 16, true);
-  view.setUint16(20, 3, true);
+  view.setUint16(20, 1, true);
   view.setUint16(22, channels, true);
   view.setUint32(24, sampleRate, true);
   view.setUint32(28, sampleRate * bytesPerFrame, true);
   view.setUint16(32, bytesPerFrame, true);
-  view.setUint16(34, 32, true);
+  view.setUint16(34, 16, true);
   text(36, "data");
   view.setUint32(40, length * bytesPerFrame, true);
   const click = clickWave(sampleRate);
-  const positions = [...new Set(beats.filter(Number.isFinite).filter((t3) => t3 >= 0).map((t3) => Math.round(t3 * sampleRate)))].sort((a3, b2) => a3 - b2);
-  const voices = countVoiceSamples(sampleRate, normalizeVoicePitch(voicePitch2));
-  const numbers = new Map(beats.map((time, index) => [Math.round(time * sampleRate), counts[index]]));
-  const placements = positions.map((beat, index) => {
-    const count = numbers.get(beat);
-    const wordStart = beat - countVoiceBeatAnchor(count, sampleRate, voicePitch2);
-    const position = Math.max(0, wordStart, positions[index - 1] ?? 0);
-    return { position, skip: position - wordStart, wave: voices[count] };
+  const beatCountByFrame = /* @__PURE__ */ new Map();
+  const frameSet = /* @__PURE__ */ new Set();
+  beats.forEach((time, index) => {
+    if (!Number.isFinite(time) || time < 0) return;
+    const frame = Math.round(time * sampleRate);
+    frameSet.add(frame);
+    if (!beatCountByFrame.has(frame)) beatCountByFrame.set(frame, Number(counts[index]) || 0);
   });
-  const events = placements.map((event, index) => {
-    const end = placements[index + 1]?.position ?? length;
-    const remaining = (event.wave?.length ?? 0) - event.skip;
-    return { ...event, length: Math.max(0, Math.min(remaining, end - event.position)) };
-  });
+  const positions = [...frameSet].sort((a3, b2) => a3 - b2);
   const chunks = [header];
-  let voiceIndex = 0;
   let beatIndex = 0;
   for (let start = 0; start < length; start += sampleRate) {
     signal?.throwIfAborted();
     const count = Math.min(sampleRate, length - start);
-    const samples = new Float32Array(count * channels);
+    const samples = new Int16Array(count * channels);
     for (let channel = 0; channel < planes.length; channel++) {
       const plane = planes[channel];
       if (!plane) continue;
-      for (let i3 = 0; i3 < count; i3++) samples[i3 * channels + channel] = plane[start + i3] ?? 0;
+      for (let i3 = 0; i3 < count; i3++) samples[i3 * channels + channel] = floatToInt16(plane[start + i3] ?? 0);
     }
     while (beatIndex < positions.length && positions[beatIndex] + click.length <= start) beatIndex++;
     for (let j = beatIndex; j < positions.length && positions[j] < start + count; j++) {
-      const offset = positions[j] - start;
-      for (let k = Math.max(0, -offset); k < click.length && offset + k < count; k++) samples[(offset + k) * channels + channels - 2] += click[k];
-    }
-    while (voiceIndex < events.length && events[voiceIndex].position + events[voiceIndex].length <= start) voiceIndex++;
-    for (let j = voiceIndex; j < events.length && events[j].position < start + count; j++) {
-      const event = events[j], offset = event.position - start;
-      for (let k = Math.max(0, -offset); k < event.length && offset + k < count; k++) {
-        const fade = Math.min(
-          1,
-          (event.length - k) / (sampleRate * 5e-3),
-          event.skip ? k / (sampleRate * 2e-3) : 1
-        );
-        samples[(offset + k) * channels + channels - 1] = event.wave[event.skip + k] * fade;
+      const frame = positions[j];
+      const offset = frame - start;
+      const markerGain = beatCountByFrame.get(frame) === 1 ? 1 : 0.45;
+      for (let k = Math.max(0, -offset); k < click.length && offset + k < count; k++) {
+        const idx = (offset + k) * channels + channels - 1;
+        const mixed = samples[idx] / 32768 + click[k] * markerGain;
+        samples[idx] = floatToInt16(mixed);
       }
     }
     chunks.push(samples);
@@ -3043,14 +3209,13 @@ var loadClickRenderer = (ctx) => {
   }
   return workletLoads.get(ctx);
 };
-var connectAlignedOutput = (ctx, source, media, stems = []) => {
-  const splitter = ctx.createChannelSplitter(4 + stems.length * 2);
+var connectAlignedOutput = (ctx, source, media, stems = [], { beats = [], counts = [], voicePitch: voicePitch2 = "standard" } = {}) => {
+  const channelCount = 3 + stems.length * 2;
+  const splitter = ctx.createChannelSplitter(channelCount);
   const clickRenderer = new AudioWorkletNode(ctx, "click-renderer", { outputChannelCount: [1] });
   const click = ctx.createGain();
   click.gain.value = 0;
-  const tickGain = ctx.createGain(), voiceGain = ctx.createGain();
-  voiceGain.gain.value = 0;
-  const nodes = [splitter, clickRenderer, tickGain, voiceGain, click], removals = [], players = {};
+  const nodes = [splitter, clickRenderer, click], removals = [], players = {};
   source.connect(splitter);
   const musicGain = (track) => {
     const stereo = ctx.createChannelMerger(2), gain = ctx.createGain();
@@ -3086,8 +3251,8 @@ var connectAlignedOutput = (ctx, source, media, stems = []) => {
     };
     Object.defineProperties(player, {
       src: { configurable: true, get: () => url },
-      currentTime: { configurable: true, get: () => media.currentTime, set: (value) => {
-        if (Math.abs(media.currentTime - value) > 5e-3) media.currentTime = value;
+      // All stems share one transport; never let legacy sync shims seek the master backwards.
+      currentTime: { configurable: true, get: () => media.currentTime, set: () => {
       } },
       duration: { configurable: true, get: () => media.duration },
       playbackRate: { configurable: true, get: () => media.playbackRate, set: (value) => {
@@ -3118,40 +3283,87 @@ var connectAlignedOutput = (ctx, source, media, stems = []) => {
     };
     player.load = () => {
     };
-    for (const name2 of ["seeking", "seeked", "canplay"]) {
-      const forward = () => player.dispatchEvent(new Event(name2));
-      media.addEventListener(name2, forward);
-      removals.push(() => media.removeEventListener(name2, forward));
+    for (const eventName of ["seeking", "seeked", "canplay"]) {
+      const forward = () => player.dispatchEvent(new Event(eventName));
+      media.addEventListener(eventName, forward);
+      removals.push(() => media.removeEventListener(eventName, forward));
     }
     apply();
     players[name] = player;
   });
-  splitter.connect(clickRenderer, 2 + stems.length * 2);
-  clickRenderer.connect(tickGain);
-  tickGain.connect(click);
-  splitter.connect(voiceGain, 3 + stems.length * 2);
-  voiceGain.connect(click);
+  splitter.connect(clickRenderer, channelCount - 1);
+  clickRenderer.connect(click);
   click.connect(ctx.destination);
-  const setPlaybackRate = (playbackRate2) => clickRenderer.port.postMessage({ playbackRate: playbackRate2 });
+  let lastRate = null;
+  let lastSound = null;
+  let lastPitch = null;
+  let lastVoicePitch = null;
+  const postVoiceAssets = (pitch) => {
+    const normalized = normalizeVoicePitch(pitch);
+    if (normalized === lastVoicePitch) return;
+    lastVoicePitch = normalized;
+    const samples = countVoiceSamples(ctx.sampleRate, normalized);
+    const anchors = {};
+    for (let n3 = 1; n3 <= 12; n3++) anchors[n3] = countVoiceBeatAnchor(n3, ctx.sampleRate, normalized);
+    clickRenderer.port.postMessage({ voiceSamples: samples, voiceAnchors: anchors });
+  };
+  clickRenderer.port.postMessage({ beats: [...beats], counts: [...counts] });
+  postVoiceAssets(voicePitch2);
+  const syncMediaClock = () => {
+    clickRenderer.port.postMessage({
+      mediaTime: media.currentTime || 0,
+      mediaPlaying: !media.paused && !media.ended
+    });
+  };
+  for (const eventName of ["play", "pause", "ended", "seeked", "ratechange"]) {
+    media.addEventListener(eventName, syncMediaClock);
+    removals.push(() => media.removeEventListener(eventName, syncMediaClock));
+  }
+  const setPlaybackRate = (playbackRate2) => {
+    const rate = Number(playbackRate2) || 1;
+    if (rate === lastRate) return;
+    lastRate = rate;
+    clickRenderer.port.postMessage({ playbackRate: rate, mediaTime: media.currentTime || 0 });
+  };
   const setClickSound = (clickSound2) => {
     const sound = normalizeClickSound(clickSound2);
-    const isVoice = sound === "voice";
-    tickGain.gain.value = isVoice ? 0 : 1;
-    voiceGain.gain.value = isVoice ? 1 : 0;
+    if (sound === lastSound) return;
+    lastSound = sound;
     clickRenderer.port.postMessage({ clickSound: sound });
   };
-  const setClickPitch = (clickPitch2) => clickRenderer.port.postMessage({ clickPitch: normalizeClickPitch(clickPitch2) });
+  const setClickPitch = (clickPitch2) => {
+    const pitch = normalizeClickPitch(clickPitch2);
+    if (pitch === lastPitch) return;
+    lastPitch = pitch;
+    clickRenderer.port.postMessage({ clickPitch: pitch });
+  };
+  const setVoicePitch = (nextVoicePitch) => postVoiceAssets(nextVoicePitch);
+  const triggerManualClick = ({ isDownbeat = false, count = 1 } = {}) => {
+    clickRenderer.port.postMessage({ triggerManual: { isDownbeat, count } });
+  };
+  const stopClick = () => clickRenderer.port.postMessage({ stop: true });
   setPlaybackRate(media.playbackRate || 1);
-  return { click, players, setPlaybackRate, setClickSound, setClickPitch, destroy() {
-    removals.forEach((remove) => remove());
-    for (const player of Object.values(players)) player.pause();
-    for (const node of nodes) node.disconnect();
-    clickRenderer.port.close();
-    delete media.volume;
-    delete media.muted;
-    media.volume = volume;
-    media.muted = muted;
-  } };
+  return {
+    click,
+    players,
+    setPlaybackRate,
+    setClickSound,
+    setClickPitch,
+    setVoicePitch,
+    triggerManualClick,
+    stopClick,
+    syncMediaClock,
+    destroy() {
+      removals.forEach((remove) => remove());
+      for (const player of Object.values(players)) player.pause();
+      for (const node of nodes) node.disconnect();
+      clickRenderer.port.close();
+      delete media.volume;
+      delete media.muted;
+      media.volume = volume;
+      media.muted = muted;
+    }
+  };
 };
 
 // frontend/src/video-gestures.js
@@ -3338,6 +3550,38 @@ var meterAtTime = (data, time) => {
   const meter = end - start;
   return meter >= 2 && meter <= 12 ? meter : null;
 };
+var beatPositionAtTime = (data, time) => {
+  const beats = data?.beats || [], heads = data?.downbeats || [];
+  if (!Number.isFinite(time) || !beats.length && !heads.length) return null;
+  const eps = 5e-3;
+  const totalBars = Math.max(heads.length, Math.round(Number(data?.total_bars) || 0));
+  if (heads.length) {
+    if (time < heads[0] - eps) {
+      const meter3 = meterAtTime(data, heads[0]) || 4;
+      const beat2 = beats.length && time >= beats[0] - eps ? 1 : 0;
+      return { bar: 0, totalBars, beat: beat2, meter: meter3 };
+    }
+    const barIndex = indexAt(heads, time + eps);
+    const meter2 = meterAtTime(data, heads[barIndex]) || 4;
+    let beat = 1;
+    if (beats.length) {
+      const barStartBeat = indexAt(beats, heads[barIndex] + eps);
+      const currentBeat2 = indexAt(beats, time + eps);
+      beat = Math.max(1, Math.min(meter2, currentBeat2 - barStartBeat + 1));
+    }
+    return { bar: barIndex + 1, totalBars: Math.max(totalBars, barIndex + 1), beat, meter: meter2 };
+  }
+  const meter = 4;
+  if (time < beats[0] - eps) return { bar: 0, totalBars: Math.max(totalBars, Math.ceil(beats.length / meter)), beat: 0, meter };
+  const currentBeat = indexAt(beats, time + eps);
+  const bar = Math.floor(currentBeat / meter) + 1;
+  return {
+    bar,
+    totalBars: Math.max(totalBars, Math.ceil(beats.length / meter), bar),
+    beat: currentBeat % meter + 1,
+    meter
+  };
+};
 
 // frontend/src/app.js
 var lucide = { createIcons: renderIcons };
@@ -3481,6 +3725,8 @@ var SELECTORS = {
   btnScoreExtractor: document.getElementById("btn-score-extractor"),
   btnLoop: document.getElementById("btn-loop"),
   btnMetro: document.getElementById("btn-metro"),
+  btnCountIn: document.getElementById("btn-count-in"),
+  btnSpeedTrainer: document.getElementById("btn-speed-trainer"),
   btnPlay: document.getElementById("btn-play"),
   btnRestart: document.getElementById("btn-restart"),
   sections: document.getElementById("sections"),
@@ -3503,9 +3749,19 @@ var SELECTORS = {
   btnSaveSections: document.getElementById("btn-save-sections"),
   btnRestoreSections: document.getElementById("btn-restore-sections"),
   metaBpm: document.getElementById("meta-bpm"),
+  metaBpmOrigin: document.getElementById("meta-bpm-origin"),
   metaTempoRange: document.getElementById("meta-tempo-range"),
   metaMeter: document.getElementById("meta-meter"),
+  metaBarCur: document.getElementById("meta-bar-cur"),
   metaBars: document.getElementById("meta-bars"),
+  beatIndicator: document.getElementById("beat-indicator"),
+  beatLeds: document.getElementById("beat-leds"),
+  speedTrainerBar: document.getElementById("speed-trainer-bar"),
+  speedTrainerStep: document.getElementById("speed-trainer-step"),
+  speedTrainerRepeats: document.getElementById("speed-trainer-repeats"),
+  speedTrainerTarget: document.getElementById("speed-trainer-target"),
+  speedTrainerLap: document.getElementById("speed-trainer-lap"),
+  timingNotice: document.getElementById("timing-notice"),
   loopInfo: document.getElementById("loop-info"),
   btnClearRange: document.getElementById("btn-clear-range"),
   timeCur: document.getElementById("time-cur"),
@@ -3632,6 +3888,11 @@ var trackedJobs = /* @__PURE__ */ new Map();
 var selectedIdxs = /* @__PURE__ */ new Set();
 var loopOn = false;
 var metroOn = false;
+var countInOn = false;
+var countInRun = null;
+var speedTrainer = { enabled: false, step: 0.05, repeats: 2, target: 1 };
+var speedTrainerLap = 0;
+var lastBeatUiKey = "";
 var autoNextOn = false;
 var playingIdx = -1;
 var audioAvailable = true;
@@ -4233,10 +4494,15 @@ var versionedVideoUrl = (url) => {
 };
 var sessionAssets = (session) => {
   const hasExplicitVideo = !!session?.assets && Object.prototype.hasOwnProperty.call(session.assets, "video");
-  const localStems = session?.assets?.stems ? Object.fromEntries(STEM_NAMES.map((stem) => [stem, `stems/${session.id}/${stem}.mp3`])) : null;
+  const rawAudio = typeof session?.assets?.audio === "string" && !/^https?:\/\//i.test(session.assets.audio) ? session.assets.audio : `audio/${session.id}.mp3`;
+  const rawStems = session?.assets?.stems;
+  const localStems = rawStems ? Object.fromEntries(STEM_NAMES.map((stem) => {
+    const configured = typeof rawStems[stem] === "string" && !/^https?:\/\//i.test(rawStems[stem]) ? rawStems[stem] : `stems/${session.id}/${stem}.mp3`;
+    return [stem, configured];
+  })) : null;
   return {
     result: `results/${session.id}.json`,
-    audio: `audio/${session.id}.mp3`,
+    audio: rawAudio,
     video: hasExplicitVideo && !session.assets.video ? "" : versionedVideoUrl(`video/${session.id}.mp4`),
     stems: localStems
   };
@@ -4527,7 +4793,47 @@ var preserveMediaPitch = (media) => {
   media.mozPreservesPitch = true;
   media.webkitPreservesPitch = true;
 };
-var applyPlaybackRate = (value) => {
+var normalizeSpeedTrainer = (raw) => ({
+  enabled: Boolean(raw?.enabled),
+  step: [0.05, 0.1].includes(Number(raw?.step)) ? Number(raw.step) : 0.05,
+  repeats: [1, 2, 4].includes(Number(raw?.repeats)) ? Number(raw.repeats) : 2,
+  target: [0.8, 0.9, 1].includes(Number(raw?.target)) ? Number(raw.target) : 1
+});
+var updateSpeedTrainerUI = () => {
+  if (SELECTORS.btnSpeedTrainer) {
+    SELECTORS.btnSpeedTrainer.classList.toggle("active", speedTrainer.enabled);
+    SELECTORS.btnSpeedTrainer.setAttribute("aria-pressed", String(speedTrainer.enabled));
+  }
+  if (SELECTORS.speedTrainerBar) {
+    SELECTORS.speedTrainerBar.hidden = !speedTrainer.enabled;
+  }
+  if (SELECTORS.speedTrainerStep) SELECTORS.speedTrainerStep.value = String(speedTrainer.step);
+  if (SELECTORS.speedTrainerRepeats) SELECTORS.speedTrainerRepeats.value = String(speedTrainer.repeats);
+  if (SELECTORS.speedTrainerTarget) SELECTORS.speedTrainerTarget.value = String(speedTrainer.target);
+  if (SELECTORS.speedTrainerLap) {
+    SELECTORS.speedTrainerLap.textContent = playbackRate >= speedTrainer.target - 1e-3 ? "\u76EE\u6A19\u9054\u6210" : `${speedTrainerLap}/${speedTrainer.repeats}\u5468`;
+  }
+};
+var resetSpeedTrainerLap = () => {
+  speedTrainerLap = 0;
+  updateSpeedTrainerUI();
+};
+var advanceSpeedTrainerLap = () => {
+  if (!speedTrainer.enabled || !loopOn) return;
+  if (playbackRate >= speedTrainer.target - 1e-3) {
+    updateSpeedTrainerUI();
+    return;
+  }
+  speedTrainerLap += 1;
+  if (speedTrainerLap >= speedTrainer.repeats) {
+    speedTrainerLap = 0;
+    const nextRate = Math.min(speedTrainer.target, Math.round((playbackRate + speedTrainer.step) * 100) / 100);
+    applyPlaybackRate(nextRate, { fromTrainer: true });
+    return;
+  }
+  updateSpeedTrainerUI();
+};
+var applyPlaybackRate = (value, { fromTrainer = false } = {}) => {
   playbackRate = clampPlaybackRate(value);
   SELECTORS.playbackRate.value = playbackRate.toFixed(2);
   SELECTORS.playbackRateVal.textContent = formatPlaybackRate(playbackRate);
@@ -4538,6 +4844,9 @@ var applyPlaybackRate = (value) => {
   SELECTORS.videoPlayer.playbackRate = playbackRate;
   syncStemPlayers(ws?.getCurrentTime?.() ?? 0);
   updateAlignedClickOutput();
+  updateBpmReading();
+  if (!fromTrainer) resetSpeedTrainerLap();
+  else updateSpeedTrainerUI();
 };
 var nudgePlaybackRate = (delta) => {
   const next = Math.round((playbackRate + delta) / PLAYBACK_RATE_STEP) * PLAYBACK_RATE_STEP;
@@ -4643,6 +4952,7 @@ var renderPresentation = () => {
   SELECTORS.timeCur.textContent = fmt(presentationTime);
   SELECTORS.timeCur.dataset.seconds = String(presentationTime);
   updateBpmReading(presentationTime);
+  updateBeatIndicator(presentationTime);
   updatePlayingRow(presentationTime);
   renderPresentationProgress(ws, presentationTime);
   const transition = Math.abs(presentationDelay - previousDelay) > 0.04 || presentationState.segment !== previousState.segment || presentationState.playing !== previousState.playing || presentationState.rate !== previousState.rate;
@@ -4675,6 +4985,7 @@ var toggleVideoFullscreen = () => {
 var setActiveTab = (tab) => {
   const scoreActive = tab === "score";
   currentFeature = scoreActive ? "score" : "structure";
+  if (scoreActive) cancelCountIn();
   if (scoreActive && ws?.isPlaying()) ws.pause();
   SELECTORS.tabStructure.classList.toggle("active", !scoreActive);
   SELECTORS.tabScore.classList.toggle("active", scoreActive);
@@ -5206,14 +5517,21 @@ var updateAlignedClickOutput = () => {
   const reference = audiblePlaybackClock().media;
   const volume = metroOn ? Number(SELECTORS.volMetro.value) / 100 : 0;
   for (const [media, output] of alignedOutputs) {
-    output.click.gain.value = media === reference ? volume : 0;
+    if (!countInRun) output.click.gain.value = media === reference ? volume : 0;
     output.setPlaybackRate(playbackRate);
     output.setClickSound(clickSound);
     output.setClickPitch(clickPitch);
+    output.setVoicePitch?.(voicePitch);
   }
 };
+var stopAlignedClicks = () => {
+  for (const output of alignedOutputs.values()) output.stopClick?.();
+};
 var startMetro = () => updateAlignedClickOutput();
-var stopMetro = () => updateAlignedClickOutput();
+var stopMetro = ({ cut = false } = {}) => {
+  updateAlignedClickOutput();
+  if (cut) stopAlignedClicks();
+};
 setInterval(() => {
   if (!ws?.isPlaying()) return;
   const { media, name } = audiblePlaybackClock();
@@ -5259,13 +5577,15 @@ var seekAudio = (targetTime, { respectLoopRange = true, loopTransition = false }
     const loopRange = getLoopRange();
     if (loopRange && clampedTime < loopRange.start) clampedTime = loopRange.start;
   }
-  stopMetro();
+  cancelCountIn({ restoreGain: false });
+  stopMetro({ cut: true });
   loopPresentationSeek = loopTransition;
   if (!loopTransition) {
     presentationClock.reset(performance.now(), clampedTime);
     syncVideoToAudio(clampedTime, { force: true });
   }
   ws.seekTo(clampedTime / duration);
+  alignedOutputs.get(ws.getMediaElement())?.syncMediaClock?.(clampedTime);
   syncStemPlayers(clampedTime, { force: true });
 };
 var cancelWaveformPreviewSeek = () => {
@@ -5351,24 +5671,88 @@ var updatePlaybackModeButtons = () => {
     button.classList.toggle("active", metroOn);
     button.setAttribute("aria-pressed", String(metroOn));
   }
+  if (SELECTORS.btnCountIn) {
+    SELECTORS.btnCountIn.classList.toggle("active", countInOn);
+    SELECTORS.btnCountIn.setAttribute("aria-pressed", String(countInOn));
+  }
+  updateSpeedTrainerUI();
 };
 var canPlayAudio = () => !!ws && audioAvailable && audioReady;
+var cancelCountIn = ({ restoreGain = true } = {}) => {
+  if (!countInRun) return;
+  clearTimeout(countInRun.timerId);
+  countInRun = null;
+  for (const button of [SELECTORS.btnPlay, SELECTORS.btnFsPlay, SELECTORS.btnCountIn]) {
+    button?.classList.remove("counting-in");
+  }
+  if (restoreGain) {
+    updateAlignedClickOutput();
+    stopAlignedClicks();
+  }
+};
+var playWithCountIn = (startTime = null) => {
+  if (!canPlayAudio()) return;
+  getCtx();
+  cancelCountIn({ restoreGain: false });
+  if (!countInOn || ws.isPlaying()) {
+    if (startTime !== null) seekAudio(startTime);
+    updateAlignedClickOutput();
+    ws.play();
+    return;
+  }
+  if (startTime !== null) seekAudio(startTime);
+  const targetTime = ws.getCurrentTime();
+  const meter = meterAtTime(currentData, targetTime) || 4;
+  const baseBpm = tempoAtTime(currentData, targetTime) || Number(currentData?.bpm) || 120;
+  const effectiveBpm = Math.max(30, baseBpm * playbackRate);
+  const stepMs = 6e4 / effectiveBpm;
+  const output = alignedOutputs.get(ws.getMediaElement());
+  const vol = Math.max(0.25, Number(SELECTORS.volMetro.value) / 100);
+  if (output) output.click.gain.value = vol;
+  const token = {};
+  countInRun = { token, timerId: 0 };
+  for (const button of [SELECTORS.btnPlay, SELECTORS.btnFsPlay, SELECTORS.btnCountIn]) {
+    button?.classList.add("counting-in");
+  }
+  const step = (beatIndex) => {
+    if (!countInRun || countInRun.token !== token) return;
+    if (beatIndex >= meter) {
+      cancelCountIn({ restoreGain: false });
+      updateAlignedClickOutput();
+      ws?.play();
+      return;
+    }
+    output?.triggerManualClick?.({ isDownbeat: beatIndex === 0, count: beatIndex + 1 });
+    updateBeatIndicator(targetTime, { override: { bar: 0, totalBars: currentData?.total_bars || 0, beat: beatIndex + 1, meter } });
+    countInRun.timerId = setTimeout(() => step(beatIndex + 1), stepMs);
+  };
+  step(0);
+};
 var togglePlayback = () => {
+  if (countInRun) {
+    cancelCountIn();
+    return;
+  }
   if (!ws || !ws.isPlaying() && !canPlayAudio()) return;
   getCtx();
   if (ws.isPlaying()) {
     ws.pause();
     return;
   }
-  ws.play();
+  playWithCountIn();
 };
-var playFromTime = (time) => {
+var playFromTime = (time, { countIn = false } = {}) => {
   if (!canPlayAudio()) return;
   getCtx();
+  if (countIn) {
+    playWithCountIn(time);
+    return;
+  }
+  cancelCountIn({ restoreGain: false });
   seekAudio(time);
   ws.play();
 };
-var playFromBeginning = () => playFromTime(0);
+var playFromBeginning = () => playFromTime(0, { countIn: countInOn });
 var seekVideoByClickSide = (event) => {
   if (!ws) return;
   const rect = SELECTORS.videoPlayer.getBoundingClientRect();
@@ -5395,13 +5779,75 @@ var handleVideoClick = (event) => {
     togglePlayback();
   }, 240);
 };
+var formatBpmNumber = (value) => {
+  const rounded = Math.round(value * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+};
 var updateBpmReading = (time = ws?.getCurrentTime?.() || 0) => {
   if (!currentData) return;
-  const value = tempoAtTime(currentData, time);
-  SELECTORS.metaBpm.textContent = Number.isInteger(value) ? String(value) : value.toFixed(1);
+  const base = tempoAtTime(currentData, time);
+  const slowed = playbackRate < 0.999;
+  const shown = slowed ? base * playbackRate : base;
+  SELECTORS.metaBpm.textContent = slowed ? formatBpmNumber(shown) : Number.isInteger(base) ? String(base) : base.toFixed(1);
+  if (SELECTORS.metaBpmOrigin) {
+    SELECTORS.metaBpmOrigin.hidden = !slowed || !(base > 0);
+    SELECTORS.metaBpmOrigin.textContent = slowed && base > 0 ? `\u539F\u66F2 ${formatBpmNumber(base)}` : "";
+  }
   const meter = meterAtTime(currentData, time);
   SELECTORS.metaMeter.hidden = !meter;
   SELECTORS.metaMeter.textContent = meter ? `${meter}\u62CD\u5B50` : "";
+};
+var updateBeatIndicator = (time = presentationTime, { override = null } = {}) => {
+  if (!SELECTORS.beatLeds || !SELECTORS.metaBarCur) return;
+  const pos = override || beatPositionAtTime(currentData, time);
+  if (!pos) {
+    if (lastBeatUiKey !== "none") {
+      lastBeatUiKey = "none";
+      SELECTORS.metaBarCur.textContent = "-";
+      SELECTORS.beatLeds.innerHTML = "";
+    }
+    return;
+  }
+  const key = `${pos.bar}:${pos.beat}:${pos.meter}`;
+  if (key === lastBeatUiKey) return;
+  lastBeatUiKey = key;
+  SELECTORS.metaBarCur.textContent = pos.bar > 0 ? String(pos.bar) : "-";
+  const count = Math.max(2, Math.min(12, pos.meter));
+  if (SELECTORS.beatLeds.childElementCount !== count) {
+    SELECTORS.beatLeds.innerHTML = Array.from({ length: count }, (_, i3) => `<span class="beat-led${i3 === 0 ? " accent" : ""}"></span>`).join("");
+  }
+  Array.from(SELECTORS.beatLeds.children).forEach((led, idx) => {
+    led.classList.toggle("active", idx + 1 === pos.beat);
+  });
+};
+var renderTimingNotice = (data) => {
+  if (!SELECTORS.timingNotice) return;
+  const conflicts = Array.isArray(data?.beatPhaseConflicts) ? data.beatPhaseConflicts : [];
+  const fallback = Boolean(data?.tempoFallback);
+  if (!conflicts.length && !fallback) {
+    SELECTORS.timingNotice.hidden = true;
+    SELECTORS.timingNotice.innerHTML = "";
+    return;
+  }
+  const parts = [];
+  if (fallback) parts.push("\u30C6\u30F3\u30DD\u5909\u5316\u304C\u5927\u304D\u3044\u305F\u3081\u53EF\u5909\u30C6\u30F3\u30DD\u3067\u89E3\u6790\u3057\u307E\u3057\u305F");
+  if (conflicts.length) parts.push(`\u62CD\u306E\u4F4D\u76F8\u304C\u4E0D\u5B89\u5B9A\u306A\u533A\u9593\u304C\u3042\u308A\u307E\u3059\uFF08${conflicts.length}\u7B87\u6240\uFF09`);
+  const jumps = conflicts.slice(0, 3).map((item) => {
+    const start = Number(item?.start);
+    const end = Number(item?.end);
+    if (!Number.isFinite(start)) return "";
+    const label = Number.isFinite(end) && end > start ? `${fmt(start)}\u2013${fmt(end)}` : fmt(start);
+    return `<button class="timing-notice-jump" type="button" data-seek-time="${start}">${escapeHtml(label)}</button>`;
+  }).filter(Boolean).join("");
+  SELECTORS.timingNotice.innerHTML = `<i data-lucide="alert-triangle" aria-hidden="true"></i><span class="timing-notice-text">${escapeHtml(parts.join(" \xB7 "))}</span>${jumps ? `<span class="timing-notice-jumps">${jumps}</span>` : ""}`;
+  SELECTORS.timingNotice.hidden = false;
+  SELECTORS.timingNotice.querySelectorAll("[data-seek-time]").forEach((button) => {
+    button.onclick = () => {
+      const target = Number(button.dataset.seekTime);
+      if (Number.isFinite(target) && canPlayAudio()) seekAudio(target, { respectLoopRange: false });
+    };
+  });
+  lucide.createIcons();
 };
 var applyBpmDisplay = () => {
   if (!currentData) return;
@@ -5426,7 +5872,7 @@ var applyBpmDisplay = () => {
     const meta = row.querySelector(".si-meta");
     if (meta) {
       const date = row.dataset.date || "";
-      const bpmText = range ? range.join("\u2013") : SELECTORS.metaBpm.textContent;
+      const bpmText = range ? range.join("\u2013") : getDisplayBpm(currentData);
       meta.innerHTML = `\u2669${escapeHtml(bpmText)}${date ? ` \xB7 ${escapeHtml(date)}` : ""}${currentTags.length ? ` \xB7 <span class="si-tags">${escapeHtml(currentTags.join(" / "))}</span>` : ""}`;
     }
   });
@@ -5979,7 +6425,6 @@ var saveSettings = async () => {
   SELECTORS.settingsSave.disabled = true;
   SELECTORS.settingsSaveStatus.textContent = "\u8A2D\u5B9A\u3092\u4FDD\u5B58\u3057\u3066\u3044\u307E\u3059...";
   try {
-    const previousVoicePitch = voicePitch;
     clickSound = normalizeClickSound(SELECTORS.settingsClickSound.value);
     clickPitch = normalizeClickPitch(SELECTORS.settingsClickPitch.value);
     voicePitch = normalizeVoicePitch(SELECTORS.settingsVoicePitch.value);
@@ -5988,7 +6433,6 @@ var saveSettings = async () => {
     saveCfg("voicePitch", voicePitch);
     flushDesktopCfg();
     updateAlignedClickOutput();
-    if (voicePitch !== previousVoicePitch && currentData) void rebuildAlignedClicks();
     let restarting = false;
     const desktop = window.practiceLabDesktop;
     if (desktop?.saveSettings) {
@@ -6124,14 +6568,26 @@ var getWaveformTimeFromClientX = (clientX) => {
   const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
   return (ws.getDuration() || 0) * ratio;
 };
-var getMovedLoopRange = (drag, clientX) => {
+var snapWaveformDragTime = (rawTime, event) => {
+  if (event?.altKey) return rawTime;
+  return snapTimeToGrid(rawTime, currentData?.beats, currentData?.downbeats, {
+    snapToBar: Boolean(event?.shiftKey)
+  });
+};
+var getMovedLoopRange = (drag, clientX, event) => {
   const duration = ws?.getDuration() ?? 0;
   const delta = getWaveformTimeFromClientX(clientX) - drag.startTime;
-  return moveCustomLoopRange({ start: drag.rangeStart, end: drag.rangeEnd }, delta, duration);
+  const moved = moveCustomLoopRange({ start: drag.rangeStart, end: drag.rangeEnd }, delta, duration);
+  if (!moved || event?.altKey) return moved;
+  const length = moved.end - moved.start;
+  const snappedStart = snapWaveformDragTime(moved.start, event);
+  const clampedStart = Math.min(Math.max(0, snappedStart), Math.max(0, duration - length));
+  return { start: clampedStart, end: clampedStart + length, kind: "custom" };
 };
 var clearCustomLoopRange = ({ clearSelection = false } = {}) => {
   customLoopRange = null;
   if (clearSelection) selectedIdxs.clear();
+  resetSpeedTrainerLap();
   renderCustomLoopRange();
   updateSelectionUI();
 };
@@ -6150,6 +6606,7 @@ var applySectionLoopRange = (indexes) => {
     kind: "custom",
     labels: sorted.map((sectionIndex) => currentData.sections[sectionIndex].label)
   };
+  resetSpeedTrainerLap();
   renderCustomLoopRange();
   updateSelectionUI();
 };
@@ -6162,6 +6619,7 @@ var applyCustomLoopRange = (start, end) => {
   }
   selectedIdxs = /* @__PURE__ */ new Set();
   customLoopRange = range;
+  resetSpeedTrainerLap();
   if (!loopOn) {
     loopOn = true;
     saveCfg("loop", true);
@@ -6223,7 +6681,27 @@ var initVideoPlayer = (videoUrl) => {
     SELECTORS.btnVideoFullscreen.hidden = true;
   };
 };
+var renderWaveformRegions = () => {
+  if (!ws || !currentData?.sections?.length) return;
+  const regionsPlugin = ws.getActivePlugins?.()[0];
+  if (!regionsPlugin) return;
+  regionsPlugin.clearRegions?.();
+  const duration = ws.getDuration() || currentData.duration || 0;
+  for (const section of currentData.sections) {
+    const color = secColor(section.label);
+    regionsPlugin.addRegion({
+      start: section.start_time,
+      end: Math.min(section.end_time, duration),
+      content: localizeSectionLabel(section.label),
+      color: rgba(color, 0.15),
+      drag: false,
+      resize: false
+    });
+  }
+};
 var initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateStems = false } = {}) => {
+  cancelCountIn({ restoreGain: false });
+  lastBeatUiKey = "";
   playbackRawAssets = { audio: audioUrl, video: videoUrl, stems: stemAssets };
   audioPreparation?.abort();
   const preparation = new AbortController();
@@ -6244,7 +6722,7 @@ var initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateSte
   for (const output of alignedOutputs.values()) output.destroy();
   alignedOutputs.clear();
   if (ws) {
-    stopMetro();
+    stopMetro({ cut: true });
     masterSourceNode?.disconnect();
     masterSourceNode = null;
     ws.destroy();
@@ -6255,31 +6733,35 @@ var initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateSte
   for (const url of alignedAssetUrls) URL.revokeObjectURL(url);
   alignedAssetUrls = [];
   const preparedUrls = [];
-  let waveform, duration;
+  let waveform, duration, beats = [], counts = [];
   const sharedStems = [];
   try {
     const original = await decodePlaybackAsset(audioUrl, preparation.signal);
     preparation.signal.throwIfAborted();
     openingAudioStart = audibleOpeningStart(original, currentData?.beats?.[0], 60 / currentData?.bpm);
-    const beats = getAdjustedBeats();
+    beats = getAdjustedBeats();
+    counts = beatCounts(beats, currentData.downbeats);
     waveform = [original.getChannelData(0)];
     duration = original.duration;
     const tracks = [];
     if (hasStemAssets({ stems: stemAssets }) && (!isMobileViewport() || activateStems)) {
-      for (const name of STEM_NAMES) {
-        let track = null;
+      const decodedStems = await Promise.all(STEM_NAMES.map(async (name) => {
         try {
-          track = await decodePlaybackAsset(stemAssets[name], preparation.signal);
+          return await decodePlaybackAsset(stemAssets[name], preparation.signal);
         } catch (error) {
           preparation.signal.throwIfAborted();
+          return null;
         }
+      }));
+      STEM_NAMES.forEach((name, index) => {
+        const track = decodedStems[index];
         tracks.push(track);
         sharedStems.push({ name, url: stemAssets[name], unavailable: !track });
-      }
+      });
     }
     await loadClickRenderer(getCtx());
     preparation.signal.throwIfAborted();
-    const blob = await alignedWav(original, beats, { tracks, voicePitch, counts: beatCounts(beats, currentData.downbeats), signal: preparation.signal });
+    const blob = await alignedWav(original, beats, { tracks, counts, signal: preparation.signal });
     audioUrl = URL.createObjectURL(blob);
     preparedUrls.push(audioUrl);
     preparation.signal.throwIfAborted();
@@ -6327,7 +6809,8 @@ var initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateSte
     getCtx(),
     masterSourceNode,
     ws.getMediaElement(),
-    sharedStems
+    sharedStems,
+    { beats, counts, voicePitch }
   ));
   if (sharedStems.length) initStemPlayers();
   applyMusicVolume(SELECTORS.volMusic.value);
@@ -6339,6 +6822,7 @@ var initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateSte
     handlingFinish = true;
     try {
       if (loopOn) {
+        advanceSpeedTrainerLap();
         const loopRange = getLoopRange();
         if (loopRange) {
           seekAudio(loopRange.start, { loopTransition: true });
@@ -6356,7 +6840,7 @@ var initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateSte
       if (await playNextInGroup()) return;
       pauseVideo();
       pauseStems();
-      stopMetro();
+      stopMetro({ cut: true });
       updatePlayButton();
     } finally {
       handlingFinish = false;
@@ -6453,7 +6937,7 @@ var initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateSte
     if (!waveformDrag || waveformDrag.pointerId !== event.pointerId) return;
     waveformDrag.currentX = event.clientX;
     if (waveformDrag.mode === "resize-start" || waveformDrag.mode === "resize-end") {
-      const edge = getWaveformTimeFromClientX(waveformDrag.currentX);
+      const edge = snapWaveformDragTime(getWaveformTimeFromClientX(waveformDrag.currentX), event);
       const start2 = Math.min(waveformDrag.anchorTime, edge);
       const end2 = Math.max(waveformDrag.anchorTime, edge);
       renderCustomLoopRange({
@@ -6466,13 +6950,13 @@ var initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateSte
     }
     if (waveformDrag.mode === "move") {
       if (Math.abs(waveformDrag.currentX - waveformDrag.startX) >= 4) waveformDrag.moved = true;
-      if (waveformDrag.moved) renderCustomLoopRange(getMovedLoopRange(waveformDrag, waveformDrag.currentX));
+      if (waveformDrag.moved) renderCustomLoopRange(getMovedLoopRange(waveformDrag, waveformDrag.currentX, event));
       return;
     }
     if (Math.abs(waveformDrag.currentX - waveformDrag.startX) >= 12) waveformDrag.moved = true;
     if (!waveformDrag.moved) return;
-    const start = getWaveformTimeFromClientX(Math.min(waveformDrag.startX, waveformDrag.currentX));
-    const end = getWaveformTimeFromClientX(Math.max(waveformDrag.startX, waveformDrag.currentX));
+    const start = snapWaveformDragTime(getWaveformTimeFromClientX(Math.min(waveformDrag.startX, waveformDrag.currentX)), event);
+    const end = snapWaveformDragTime(getWaveformTimeFromClientX(Math.max(waveformDrag.startX, waveformDrag.currentX)), event);
     renderCustomLoopRange({ start, end, kind: "custom" });
   };
   SELECTORS.waveformWrap.onpointerup = (event) => {
@@ -6487,7 +6971,7 @@ var initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateSte
     SELECTORS.waveformWrap.classList.remove("resizing-loop");
     SELECTORS.waveformWrap.classList.remove("moving-loop");
     if (drag.mode === "resize-start" || drag.mode === "resize-end") {
-      const edge = getWaveformTimeFromClientX(endX);
+      const edge = snapWaveformDragTime(getWaveformTimeFromClientX(endX), event);
       applyCustomLoopRange(
         Math.min(drag.anchorTime, edge),
         Math.max(drag.anchorTime, edge)
@@ -6500,7 +6984,7 @@ var initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateSte
         seekAudio(getWaveformTimeFromClientX(event.clientX));
         return;
       }
-      const range = getMovedLoopRange(drag, endX);
+      const range = getMovedLoopRange(drag, endX, event);
       applyCustomLoopRange(range.start, range.end);
       return;
     }
@@ -6509,9 +6993,13 @@ var initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateSte
       seekAudio(getWaveformTimeFromClientX(event.clientX));
       return;
     }
+    const rawStart = getWaveformTimeFromClientX(Math.min(startX, endX));
+    const rawEnd = getWaveformTimeFromClientX(Math.max(startX, endX));
+    const snappedStart = snapWaveformDragTime(rawStart, event);
+    const snappedEnd = snapWaveformDragTime(rawEnd, event);
     applyCustomLoopRange(
-      getWaveformTimeFromClientX(Math.min(startX, endX)),
-      getWaveformTimeFromClientX(Math.max(startX, endX))
+      snappedEnd > snappedStart ? snappedStart : rawStart,
+      snappedEnd > snappedStart ? snappedEnd : rawEnd
     );
   };
   SELECTORS.waveformWrap.onpointercancel = (event) => {
@@ -6532,18 +7020,9 @@ var initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateSte
     applyCurrentPlaybackRate();
     const duration2 = ws.getDuration();
     SELECTORS.timeTot.textContent = fmt(duration2);
-    for (const section of currentData.sections) {
-      const color = secColor(section.label);
-      getRegions().addRegion({
-        start: section.start_time,
-        end: Math.min(section.end_time, duration2),
-        content: localizeSectionLabel(section.label),
-        color: rgba(color, 0.15),
-        drag: false,
-        resize: false
-      });
-    }
+    renderWaveformRegions();
     renderFourBarGrid();
+    updateBeatIndicator(ws.getCurrentTime());
     if (SELECTORS.sectionEditor?.open) {
       drawSectionEditorWaveform();
       syncSectionEditorPlaybackAvailability();
@@ -6557,6 +7036,7 @@ var initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateSte
     if (loopOn && ws.isPlaying() && !SELECTORS.sectionEditor?.open) {
       const loopRange = getLoopRange();
       if (shouldRestartLoop(time, loopRange)) {
+        if (time >= loopRange.end) advanceSpeedTrainerLap();
         seekAudio(loopRange.start, { loopTransition: true });
       }
     }
@@ -6576,13 +7056,13 @@ var initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateSte
     logPlaybackDiagnostic("audio-pause", mediaDiagnosticDetails(audioMedia));
     renderPresentation();
     pauseStems();
-    stopMetro();
+    stopMetro({ cut: true });
     updatePlayButton();
     if (SELECTORS.sectionEditor?.open) updateSectionEditorPlayer();
   });
   ws.on("seeking", () => {
     const time = ws.getCurrentTime();
-    stopMetro();
+    stopMetro({ cut: true });
     if (!loopPresentationSeek) {
       presentationClock.reset(performance.now(), time);
       syncVideoToAudio(time, { force: true });
@@ -6636,9 +7116,49 @@ var setupControls = () => {
     saveCfg("metro", metroOn);
     updatePlaybackModeButtons();
     if (metroOn && ws?.isPlaying()) startMetro();
-    else stopMetro();
+    else stopMetro({ cut: !metroOn });
   };
   SELECTORS.btnFsMetro.onclick = SELECTORS.btnMetro.onclick;
+  if (SELECTORS.btnCountIn) {
+    SELECTORS.btnCountIn.onclick = () => {
+      countInOn = !countInOn;
+      saveCfg("countIn", countInOn);
+      if (!countInOn) cancelCountIn();
+      updatePlaybackModeButtons();
+    };
+  }
+  if (SELECTORS.btnSpeedTrainer) {
+    SELECTORS.btnSpeedTrainer.onclick = () => {
+      speedTrainer = { ...speedTrainer, enabled: !speedTrainer.enabled };
+      saveCfg("speedTrainer", speedTrainer);
+      resetSpeedTrainerLap();
+      if (speedTrainer.enabled && !loopOn) {
+        loopOn = true;
+        saveCfg("loop", true);
+        if (autoNextOn) {
+          autoNextOn = false;
+          saveCfg(autoNextKey, false);
+        }
+        updatePlaybackModeButtons();
+        updateSelectionUI();
+      } else {
+        updateSpeedTrainerUI();
+      }
+    };
+  }
+  const updateSpeedTrainerConfig = () => {
+    speedTrainer = normalizeSpeedTrainer({
+      ...speedTrainer,
+      step: Number(SELECTORS.speedTrainerStep?.value),
+      repeats: Number(SELECTORS.speedTrainerRepeats?.value),
+      target: Number(SELECTORS.speedTrainerTarget?.value)
+    });
+    saveCfg("speedTrainer", speedTrainer);
+    resetSpeedTrainerLap();
+  };
+  if (SELECTORS.speedTrainerStep) SELECTORS.speedTrainerStep.onchange = updateSpeedTrainerConfig;
+  if (SELECTORS.speedTrainerRepeats) SELECTORS.speedTrainerRepeats.onchange = updateSpeedTrainerConfig;
+  if (SELECTORS.speedTrainerTarget) SELECTORS.speedTrainerTarget.onchange = updateSpeedTrainerConfig;
   SELECTORS.btnReanalyze.onclick = () => openAnalysisDialog({ reanalyze: true });
   SELECTORS.btnAutoNext.onclick = () => {
     autoNextOn = !autoNextOn;
@@ -6735,50 +7255,11 @@ var setupControls = () => {
     applyStemMix();
   };
 };
-var showResult = (data, id, { autoplay = false } = {}) => {
-  pendingPlaybackRestore = null;
-  currentData = data;
-  currentId = id;
-  SELECTORS.btnEditSections.hidden = !hasServer;
-  SELECTORS.btnEditSections.disabled = !data.sections?.length || !data.total_bars;
-  saveCfg(lastStructureSessionKey, id);
-  currentPlaybackGroup = findPlaybackGroupForSession(id);
-  const assets = sessionAssets(data);
-  const isLocalAudio = data.sourceType === "local_audio";
-  selectedIdxs = /* @__PURE__ */ new Set();
-  customLoopRange = null;
-  playingIdx = -1;
-  audioAvailable = true;
-  audioReady = false;
-  videoAvailable = true;
-  loopOn = cfg().loop ?? false;
-  metroOn = cfg().metro ?? false;
-  autoNextOn = cfg()[autoNextKey] ?? false;
-  playbackRate = clampPlaybackRate(cfg().playbackRate ?? 1);
-  SELECTORS.structureWorkspace.hidden = false;
-  if (SELECTORS.emptyWelcome) SELECTORS.emptyWelcome.hidden = true;
-  SELECTORS.playerCard.hidden = false;
-  SELECTORS.inputCard.hidden = !SELECTORS.analysisDialog.open;
-  SELECTORS.topbarSong.hidden = false;
-  SELECTORS.topbarActions.hidden = false;
-  SELECTORS.topbarSong.textContent = data.title || "";
-  SELECTORS.timeCur.textContent = "00:00";
-  SELECTORS.timeTot.textContent = fmt(data.duration || 0);
-  updatePlaybackModeButtons();
-  SELECTORS.loopInfo.textContent = "";
-  SELECTORS.btnNewUrl.hidden = !hasServer;
-  SELECTORS.btnAutoNext.hidden = false;
-  SELECTORS.btnYouTube.hidden = !hasServer || isLocalAudio;
-  SELECTORS.btnScoreExtractor.hidden = !hasServer || isLocalAudio;
-  SELECTORS.btnReanalyze.hidden = !hasServer;
-  SELECTORS.btnClearRange.hidden = true;
-  applyPlaybackRate(playbackRate);
-  const playerInitialization = initWaveSurfer(assets.audio, assets.video, assets.stems);
-  renderStemPanel(assets);
-  setupControls();
-  const maxBars = Math.max(...data.sections.map((section) => section.bar_count));
+var renderSectionsList = (data) => {
+  const sections = Array.isArray(data?.sections) ? data.sections : [];
+  const maxBars = Math.max(1, ...sections.map((section) => Number(section.bar_count || 0)));
   SELECTORS.sections.innerHTML = "";
-  data.sections.forEach((section, index) => {
+  sections.forEach((section, index) => {
     const color = secColor(section.label);
     const row = document.createElement("div");
     row.className = "sec-row";
@@ -6821,7 +7302,69 @@ var showResult = (data, id, { autoplay = false } = {}) => {
     };
     SELECTORS.sections.appendChild(row);
   });
+};
+var applyUpdatedSectionsInPlace = (updated) => {
+  currentData = updated;
+  SELECTORS.btnEditSections.disabled = !updated.sections?.length || !updated.total_bars;
+  const maxIdx = Math.max(0, (updated.sections?.length || 0) - 1);
+  selectedIdxs = new Set([...selectedIdxs].filter((idx) => idx >= 0 && idx <= maxIdx));
+  renderSectionsList(updated);
+  renderWaveformRegions();
   applyBpmDisplay();
+  updateSelectionUI();
+  playingIdx = -1;
+  updatePlayingRow(presentationTime);
+};
+var showResult = (data, id, { autoplay = false } = {}) => {
+  cancelCountIn({ restoreGain: false });
+  lastBeatUiKey = "";
+  pendingPlaybackRestore = null;
+  currentData = data;
+  currentId = id;
+  SELECTORS.btnEditSections.hidden = !hasServer;
+  SELECTORS.btnEditSections.disabled = !data.sections?.length || !data.total_bars;
+  saveCfg(lastStructureSessionKey, id);
+  currentPlaybackGroup = findPlaybackGroupForSession(id);
+  const assets = sessionAssets(data);
+  const isLocalAudio = data.sourceType === "local_audio";
+  selectedIdxs = /* @__PURE__ */ new Set();
+  customLoopRange = null;
+  playingIdx = -1;
+  audioAvailable = true;
+  audioReady = false;
+  videoAvailable = true;
+  loopOn = cfg().loop ?? false;
+  metroOn = cfg().metro ?? false;
+  countInOn = cfg().countIn ?? false;
+  speedTrainer = normalizeSpeedTrainer(cfg().speedTrainer);
+  speedTrainerLap = 0;
+  autoNextOn = cfg()[autoNextKey] ?? false;
+  playbackRate = clampPlaybackRate(cfg().playbackRate ?? 1);
+  SELECTORS.structureWorkspace.hidden = false;
+  if (SELECTORS.emptyWelcome) SELECTORS.emptyWelcome.hidden = true;
+  SELECTORS.playerCard.hidden = false;
+  SELECTORS.inputCard.hidden = !SELECTORS.analysisDialog.open;
+  SELECTORS.topbarSong.hidden = false;
+  SELECTORS.topbarActions.hidden = false;
+  SELECTORS.topbarSong.textContent = data.title || "";
+  SELECTORS.timeCur.textContent = "00:00";
+  SELECTORS.timeTot.textContent = fmt(data.duration || 0);
+  updatePlaybackModeButtons();
+  SELECTORS.loopInfo.textContent = "";
+  SELECTORS.btnNewUrl.hidden = !hasServer;
+  SELECTORS.btnAutoNext.hidden = false;
+  SELECTORS.btnYouTube.hidden = !hasServer || isLocalAudio;
+  SELECTORS.btnScoreExtractor.hidden = !hasServer || isLocalAudio;
+  SELECTORS.btnReanalyze.hidden = !hasServer;
+  SELECTORS.btnClearRange.hidden = true;
+  applyPlaybackRate(playbackRate);
+  const playerInitialization = initWaveSurfer(assets.audio, assets.video, assets.stems);
+  renderStemPanel(assets);
+  setupControls();
+  renderSectionsList(data);
+  renderTimingNotice(data);
+  applyBpmDisplay();
+  updateBeatIndicator(0);
   document.querySelectorAll(".si").forEach((element) => {
     element.classList.toggle("active", element.dataset.id === id);
   });
@@ -7101,9 +7644,16 @@ var openSectionEditor = () => {
 var applySectionDraftAction = (index, action) => {
   stopSectionEditorPreview();
   syncSectionEditorSelectionFromFields();
-  sectionEditorDraft = mutateSectionDraft(sectionEditorDraft, index, action);
-  if (action === "split") sectionEditorSelectedIndex = Math.min(index + 1, sectionEditorDraft.length - 1);
-  else sectionEditorSelectedIndex = Math.min(index, sectionEditorDraft.length - 1);
+  if (action === "split") {
+    const times = sectionBoundaryTimes(currentData);
+    const currentTime = sectionEditorScrubState?.time ?? ws?.getCurrentTime?.() ?? presentationTime;
+    const splitBar = nearestSectionBoundary(times, currentTime) + 1;
+    sectionEditorDraft = splitSectionAtBar(sectionEditorDraft, index, splitBar);
+    sectionEditorSelectedIndex = Math.min(index + 1, sectionEditorDraft.length - 1);
+  } else {
+    sectionEditorDraft = mutateSectionDraft(sectionEditorDraft, index, action);
+    sectionEditorSelectedIndex = Math.min(index, sectionEditorDraft.length - 1);
+  }
   renderSectionEditor();
 };
 var saveSectionEditor = async () => {
@@ -7119,7 +7669,7 @@ var saveSectionEditor = async () => {
     const updated = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(updated.detail || "\u30BB\u30AF\u30B7\u30E7\u30F3\u3092\u4FDD\u5B58\u3067\u304D\u307E\u305B\u3093\u3067\u3057\u305F");
     SELECTORS.sectionEditor.close();
-    showResult(updated, currentId);
+    applyUpdatedSectionsInPlace(updated);
   } catch (error) {
     SELECTORS.sectionEditorError.textContent = error.message;
   } finally {
@@ -7134,7 +7684,7 @@ var restoreAutomaticSections = async () => {
     const updated = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(updated.detail || "\u81EA\u52D5\u89E3\u6790\u7D50\u679C\u3078\u623B\u305B\u307E\u305B\u3093\u3067\u3057\u305F");
     SELECTORS.sectionEditor.close();
-    showResult(updated, currentId);
+    applyUpdatedSectionsInPlace(updated);
   } catch (error) {
     SELECTORS.sectionEditorError.textContent = error.message;
   }
@@ -7917,13 +8467,14 @@ document.addEventListener("keydown", (event) => {
       return;
     }
   }
-  if (event.defaultPrevented || !acceptsPlaybackShortcuts(event.target, {
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || !acceptsPlaybackShortcuts(event.target, {
     dialogOpen: !!document.querySelector("dialog[open]")
   })) return;
   if (event.code === "Space") {
     event.preventDefault();
     if (currentFeature !== "structure") return;
     togglePlayback();
+    return;
   }
   if (event.shiftKey && (event.key === ">" || event.code === "Period")) {
     event.preventDefault();
@@ -7935,11 +8486,69 @@ document.addEventListener("keydown", (event) => {
     nudgePlaybackRate(-PLAYBACK_RATE_STEP);
     return;
   }
+  if (currentFeature !== "structure") return;
   if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-    if (currentFeature !== "structure" || !ws) return;
+    if (!ws) return;
     event.preventDefault();
     const seekSeconds = 5 * playbackRate;
     seekAudio(ws.getCurrentTime() + (event.key === "ArrowRight" ? seekSeconds : -seekSeconds));
+    return;
+  }
+  if (!event.shiftKey && event.code === "KeyL") {
+    event.preventDefault();
+    SELECTORS.btnLoop?.click();
+    return;
+  }
+  if (!event.shiftKey && event.code === "KeyC") {
+    event.preventDefault();
+    SELECTORS.btnMetro?.click();
+    return;
+  }
+  if (!event.shiftKey && event.code === "KeyK") {
+    event.preventDefault();
+    SELECTORS.btnCountIn?.click();
+    return;
+  }
+  if (!event.shiftKey && (event.code === "Digit0" || event.code === "KeyR")) {
+    if (!canPlayAudio()) return;
+    event.preventDefault();
+    const range = loopOn ? getLoopRange() : null;
+    playFromTime(range ? range.start : 0, { countIn: countInOn });
+    return;
+  }
+  if (!event.shiftKey && (event.code === "BracketLeft" || event.code === "BracketRight")) {
+    const sections = currentData?.sections || [];
+    if (!sections.length || !canPlayAudio()) return;
+    event.preventDefault();
+    const nowTime = ws.getCurrentTime();
+    const curIdx = playingIdx >= 0 ? playingIdx : sections.findIndex((sec) => nowTime >= sec.start_time && nowTime < sec.end_time);
+    const step = event.code === "BracketRight" ? 1 : -1;
+    const baseIdx = curIdx >= 0 ? curIdx : step > 0 ? -1 : sections.length;
+    const targetIdx = Math.max(0, Math.min(sections.length - 1, baseIdx + step));
+    const target = sections[targetIdx];
+    if (target) {
+      if (loopOn) applySectionLoopRange([targetIdx]);
+      seekAudio(target.start_time, { respectLoopRange: false });
+    }
+    return;
+  }
+  if (["Digit1", "Digit2", "Digit3", "Digit4"].includes(event.code)) {
+    if (!hasStemAssets({ stems: currentStemAssets })) return;
+    const stem = STEM_NAMES[Number(event.code.slice(-1)) - 1];
+    if (!stem) return;
+    event.preventDefault();
+    if (event.shiftKey) setStemMixMode(stem, "solo");
+    else SELECTORS.stemControls[stem]?.enabled?.click();
+    return;
+  }
+  if (!event.shiftKey && event.code === "KeyF") {
+    event.preventDefault();
+    toggleVideoFullscreen();
+    return;
+  }
+  if (!event.shiftKey && (event.code === "Equal" || event.code === "Backspace")) {
+    event.preventDefault();
+    applyPlaybackRate(DEFAULT_PLAYBACK_RATE);
   }
 });
 document.addEventListener("click", hideContextMenu);
@@ -8256,6 +8865,8 @@ lucide/dist/esm/icons/skip-back.js:
 lucide/dist/esm/icons/square.js:
 lucide/dist/esm/icons/timer.js:
 lucide/dist/esm/icons/trash-2.js:
+lucide/dist/esm/icons/trending-up.js:
+lucide/dist/esm/icons/triangle-alert.js:
 lucide/dist/esm/icons/upload.js:
 lucide/dist/esm/icons/volume-2.js:
 lucide/dist/esm/icons/volume-x.js:

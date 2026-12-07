@@ -886,12 +886,14 @@ test("セクション編集のスクラブ中は音声を止めて動画だけ�
   await expect(playerToggle).toHaveAttribute("data-playing", "true");
   await expect.poll(async () => Number(await playhead.getAttribute("aria-valuenow"))).toBeGreaterThan(.5);
   await expect(page.getByLabel("選択中のセクション名")).toHaveValue("Aメロ");
-  await page.getByRole("button", { name: "中央で分割", exact: true }).click();
+  await page.getByRole("button", { name: "再生位置で分割", exact: true }).click();
   await expect(page.locator(".section-editor-segment")).toHaveCount(2);
   await expect(page.getByLabel("選択中のセクション名")).toHaveValue("Aメロ");
   await page.locator("#btn-save-sections").click();
   await expect.poll(() => saved?.sections?.length).toBe(2);
-  expect(saved.sections.map(section => [section.startBar, section.endBar])).toEqual([[1, 2], [3, 4]]);
+  expect(saved.sections[0].startBar).toBe(1);
+  expect(saved.sections[1].endBar).toBe(4);
+  expect(saved.sections[0].endBar + 1).toBe(saved.sections[1].startBar);
   expect(saved.sections.map(section => section.label)).toEqual(["Aメロ", "Aメロ"]);
 });
 
@@ -1170,4 +1172,56 @@ test("YouTube MusicのURLを送信し、曲のサムネイルを一覧へ表示�
   await page.locator('#analyze-btn').click();
   await expect(page.locator('#analysis-dialog')).not.toBeVisible();
   expect(submitted.url).toBe(url);
+});
+
+test("実効BPM・拍LED・カウントイン・スピードトレーナー・位相警告・ショートカットが動作する", async ({ page }) => {
+  const resultWithConflict = {
+    ...baselineResult,
+    bpm: 120,
+    total_bars: 4,
+    duration: 8,
+    beats: Array.from({ length: 16 }, (_, i) => i * 0.5),
+    downbeats: [0, 2, 4, 6],
+    beatPhaseConflicts: [{ start: 4, end: 6 }],
+  };
+  await page.route("**/results/e2e-baseline.json", route => route.fulfill({ json: resultWithConflict }));
+  await page.route("**/audio/e2e-baseline*", route => route.fulfill({ contentType: "audio/wav", body: silentWav(8) }));
+  await page.goto("/");
+  await expect(page.locator("#btn-play")).toBeEnabled();
+
+  // Original BPM and beat LEDs
+  await expect(page.locator("#meta-bpm")).toHaveText("120");
+  await expect(page.locator("#meta-bpm-origin")).toBeHidden();
+  await expect(page.locator("#beat-leds .beat-led")).toHaveCount(4);
+
+  // Timing diagnostic notice + clickable jump
+  await expect(page.locator("#timing-notice")).toBeVisible();
+  await expect(page.locator(".timing-notice-jump")).toHaveText("00:04–00:06");
+  await page.locator(".timing-notice-jump").click();
+  await expect(page.locator("#meta-bar-cur")).toHaveText("3");
+
+  // Effective BPM at 0.75x + reset via '=' shortcut
+  await page.locator("#playback-rate").evaluate(el => {
+    el.value = "0.75";
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await expect(page.locator("#meta-bpm")).toHaveText("90");
+  await expect(page.locator("#meta-bpm-origin")).toHaveText("原曲 120");
+  await page.keyboard.press("Equal");
+  await expect(page.locator("#playback-rate-val")).toHaveText("1.00x");
+  await expect(page.locator("#meta-bpm")).toHaveText("120");
+  await expect(page.locator("#meta-bpm-origin")).toBeHidden();
+
+  // Keyboard shortcuts: L (loop), C (click), K (count-in)
+  await page.keyboard.press("KeyL");
+  await expect(page.locator("#btn-loop")).toHaveAttribute("aria-pressed", "true");
+  await page.keyboard.press("KeyC");
+  await expect(page.locator("#btn-metro")).toHaveAttribute("aria-pressed", "true");
+  await page.keyboard.press("KeyK");
+  await expect(page.locator("#btn-count-in")).toHaveAttribute("aria-pressed", "true");
+
+  // Speed trainer toggle opens config bar
+  await page.locator("#btn-speed-trainer").click();
+  await expect(page.locator("#speed-trainer-bar")).toBeVisible();
+  await expect(page.locator("#speed-trainer-lap")).toHaveText("目標達成");
 });

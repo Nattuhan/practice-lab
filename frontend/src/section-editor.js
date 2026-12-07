@@ -1,3 +1,18 @@
+export const splitSectionAtBar = (draft, index, splitBar) => {
+  const next = draft.map(section => ({ ...section }));
+  const section = next[index];
+  if (!section || section.startBar >= section.endBar) return next;
+  const target = Math.round(Number(splitBar));
+  const firstEnd = Number.isFinite(target) && target > section.startBar && target <= section.endBar
+    ? target - 1
+    : Math.floor((section.startBar + section.endBar) / 2);
+  next.splice(index, 1,
+    { ...section, endBar: firstEnd },
+    { ...section, startBar: firstEnd + 1 },
+  );
+  return next;
+};
+
 export const mutateSectionDraft = (draft, index, action) => {
   const next = draft.map(section => ({ ...section }));
   const section = next[index];

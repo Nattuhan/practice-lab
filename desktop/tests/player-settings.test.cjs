@@ -4,6 +4,8 @@ const { isAllowedPlayerSettingKey, sanitizePlayerSettings } = require("../player
 
 test("再生・音量・曲別補正の設定だけを保存対象にする", () => {
   assert.equal(isAllowedPlayerSettingKey("volMusic"), true);
+  assert.equal(isAllowedPlayerSettingKey("countIn"), true);
+  assert.equal(isAllowedPlayerSettingKey("speedTrainer"), true);
   assert.equal(isAllowedPlayerSettingKey("bpmFactor:session-1"), false);
   assert.equal(isAllowedPlayerSettingKey("clickOffsetHalfBeat:session-1"), true);
   assert.equal(isAllowedPlayerSettingKey("cloudSecret"), false);

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; connect-src 'self' blob:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'">
   <title>PracticeLab</title>
-  <link rel="stylesheet" href="styles.css?v=2.1.0-matte-studio">
+  <link rel="stylesheet" href="styles.css?v=2.2.0-practice">
 </head>
 <body>
 <div class="shell">
@@ -153,12 +153,14 @@
         <div class="practice-controls">
         <div class="transport-bar">
           <div class="transport-controls" aria-label="再生操作">
-            <button class="t-btn t-play" id="btn-play" type="button" aria-label="再生／一時停止" title="再生／一時停止"><i data-lucide="play" class="play-icon"></i><i data-lucide="pause" class="pause-icon"></i></button>
-            <button class="t-btn icon-only" id="btn-restart" type="button" aria-label="先頭から再生" title="先頭から再生"><i data-lucide="skip-back"></i></button>
+            <button class="t-btn t-play" id="btn-play" type="button" aria-label="再生／一時停止" title="再生／一時停止 (Space)"><i data-lucide="play" class="play-icon"></i><i data-lucide="pause" class="pause-icon"></i></button>
+            <button class="t-btn icon-only" id="btn-restart" type="button" aria-label="先頭から再生" title="先頭から再生 (0 / R)"><i data-lucide="skip-back"></i></button>
             <div class="t-sep"></div>
-            <button class="t-btn icon-only" id="btn-loop" type="button" aria-label="ループ" aria-pressed="false" title="選択範囲をループ"><i data-lucide="repeat-2"></i></button>
+            <button class="t-btn icon-only" id="btn-loop" type="button" aria-label="ループ" aria-pressed="false" title="選択範囲をループ (L)"><i data-lucide="repeat-2"></i></button>
             <button class="t-btn mode-btn" id="btn-auto-next" type="button" aria-label="自動で次へ" aria-pressed="false" title="曲が終わると次の曲を再生します。ループ中は無効です。" hidden><i data-lucide="list-end"></i><span>次へ</span></button>
-            <button class="t-btn icon-only" id="btn-metro" type="button" aria-label="クリック" aria-pressed="false" title="クリック"><i data-lucide="music-2"></i></button>
+            <button class="t-btn icon-only" id="btn-metro" type="button" aria-label="クリック" aria-pressed="false" title="クリック (C)"><i data-lucide="music-2"></i></button>
+            <button class="t-btn icon-only" id="btn-count-in" type="button" aria-label="カウントイン" aria-pressed="false" title="カウントイン (K)：再生前に1小節クリックで合図"><i data-lucide="timer"></i></button>
+            <button class="t-btn icon-only" id="btn-speed-trainer" type="button" aria-label="スピードトレーナー" aria-pressed="false" title="スピードトレーナー：ループ周回ごとに速度アップ"><i data-lucide="trending-up"></i></button>
           </div>
         </div>
 
@@ -178,11 +180,11 @@
 
           <div class="tempo-controls" aria-label="テンポ操作">
             <div class="bpm-item">
-              <div class="bpm-info"><div class="bpm-reading"><span class="stat-lbl">BPM</span><span class="stat-val orange" id="meta-bpm">-</span><span class="bpm-meter" id="meta-meter" hidden></span></div><span class="bpm-tempo-range" id="meta-tempo-range" hidden></span></div>
+              <div class="bpm-info"><div class="bpm-reading"><span class="stat-lbl">BPM</span><span class="stat-val orange" id="meta-bpm">-</span><span class="bpm-origin" id="meta-bpm-origin" hidden></span><span class="bpm-meter" id="meta-meter" hidden></span></div><span class="bpm-tempo-range" id="meta-tempo-range" hidden></span></div>
             </div>
             <div class="vol-item speed-item">
               <span class="vol-lbl" title="再生速度"><i data-lucide="gauge"></i><span>速度</span></span>
-              <button class="mini-btn icon-only speed-reset" id="btn-speed-reset" type="button" aria-label="再生速度を戻す" title="再生速度を戻す"><i data-lucide="rotate-ccw"></i></button>
+              <button class="mini-btn icon-only speed-reset" id="btn-speed-reset" type="button" aria-label="再生速度を戻す" title="再生速度を戻す (=)"><i data-lucide="rotate-ccw"></i></button>
               <input type="range" id="playback-rate" min="0.25" max="1" step="0.05" value="1" aria-label="再生速度">
               <span class="vol-val speed-val" id="playback-rate-val">1.00x</span>
             </div>
@@ -192,7 +194,7 @@
 
         <div class="video-wrap" id="video-wrap">
           <video id="video-player" muted playsinline preload="metadata"></video>
-          <button class="video-fullscreen-btn icon-btn" id="btn-video-fullscreen" type="button" aria-label="動画を全画面表示" title="動画を全画面表示"><i data-lucide="maximize"></i></button>
+          <button class="video-fullscreen-btn icon-btn" id="btn-video-fullscreen" type="button" aria-label="動画を全画面表示" title="動画を全画面表示 (F)"><i data-lucide="maximize"></i></button>
           <div class="video-fs-hud">
             <div class="video-fs-controls">
               <button class="t-btn t-play" id="btn-fs-play" type="button" aria-label="再生／一時停止" title="再生／一時停止"><i data-lucide="play" class="play-icon"></i><i data-lucide="pause" class="pause-icon"></i></button>
@@ -219,19 +221,30 @@
         </div>
 
         <div class="stats-bar">
-          <div class="stat">
-            <span class="stat-val" id="meta-bars">-</span>
+          <div class="stat bar-stat">
+            <span class="stat-val bar-counter"><span id="meta-bar-cur">-</span><span class="bar-sep">/</span><span id="meta-bars">-</span></span>
             <span class="stat-lbl">小節</span>
+          </div>
+          <div class="stat beat-stat" id="beat-indicator" aria-label="現在の拍">
+            <div class="beat-leds" id="beat-leds" aria-hidden="true"></div>
           </div>
           <div class="loop-stat">
             <span class="loop-info" id="loop-info"></span>
             <button class="mini-btn clear-range-btn" id="btn-clear-range" hidden>範囲を解除</button>
           </div>
         </div>
+        <div class="speed-trainer-bar" id="speed-trainer-bar" hidden>
+          <span class="speed-trainer-title"><i data-lucide="trending-up" aria-hidden="true"></i><span>スピードトレーナー</span></span>
+          <label class="speed-trainer-field"><span>増加</span><select id="speed-trainer-step" aria-label="1回の速度アップ幅"><option value="0.05" selected>+5%</option><option value="0.1">+10%</option></select></label>
+          <label class="speed-trainer-field"><span>間隔</span><select id="speed-trainer-repeats" aria-label="速度アップまでのループ回数"><option value="1">毎1周</option><option value="2" selected>毎2周</option><option value="4">毎4周</option></select></label>
+          <label class="speed-trainer-field"><span>目標</span><select id="speed-trainer-target" aria-label="目標速度"><option value="0.8">0.80x</option><option value="0.9">0.90x</option><option value="1" selected>1.00x</option></select></label>
+          <span class="speed-trainer-lap" id="speed-trainer-lap">0/2周</span>
+        </div>
+        <div class="timing-notice" id="timing-notice" role="status" hidden></div>
 
           <div class="sec-header-row">
             <span class="sec-hdr-label">セクション</span>
-            <span class="sec-hdr-hint">クリックで移動 · Shift+クリックまたは波形ドラッグでループ</span>
+            <span class="sec-hdr-hint">クリックで移動 · Shift+クリックまたは波形ドラッグでループ（Altで自由選択）</span>
             <button class="mini-btn" id="btn-edit-sections" type="button">編集</button>
           </div>
           <div class="sections" id="sections"></div>
@@ -729,7 +742,7 @@
         </div>
         <div class="section-editor-tools">
           <button class="section-editor-preview" id="section-editor-preview" type="button"><i data-lucide="play"></i><span>選択だけ再生</span></button>
-          <button type="button" data-section-action="split">中央で分割</button>
+          <button type="button" data-section-action="split" title="再生位置が選択セクション内ならその小節で分割、範囲外なら中央で分割">再生位置で分割</button>
           <button type="button" data-section-action="merge">次と結合</button>
           <button class="section-editor-delete" type="button" data-section-action="delete">削除</button>
         </div>
@@ -763,6 +776,6 @@
 
 <div id="completion-notifications" role="status" aria-live="polite" aria-relevant="additions"></div>
 
-<script type="module" src="app.js?v=2.1.0-matte-studio"></script>
+<script type="module" src="app.js?v=2.2.0-practice"></script>
 </body>
 </html>

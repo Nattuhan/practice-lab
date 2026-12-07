@@ -37,3 +37,37 @@ export const shouldRestartLoop = (time, range) => {
   if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return false;
   return time < start - LOOP_START_TOLERANCE_SECONDS || time >= end;
 };
+
+const nearestSortedValue = (values, target) => {
+  let left = 0;
+  let right = values.length - 1;
+  while (left < right) {
+    const mid = (left + right) >>> 1;
+    if (values[mid] < target) left = mid + 1;
+    else right = mid;
+  }
+  const hi = values[left];
+  if (left === 0) return hi;
+  const lo = values[left - 1];
+  return Math.abs(target - lo) <= Math.abs(hi - target) ? lo : hi;
+};
+
+/**
+ * Snap a waveform drag timestamp to the nearest beat (or downbeat when snapToBar is true).
+ * Returns the original time when no nearby grid point exists.
+ */
+export const snapTimeToGrid = (time, beats, downbeats, { snapToBar = false, maxSnapSeconds = 2.5 } = {}) => {
+  const value = Number(time);
+  if (!Number.isFinite(value)) return time;
+  const grid = snapToBar && downbeats?.length
+    ? downbeats
+    : beats?.length
+      ? beats
+      : downbeats?.length
+        ? downbeats
+        : null;
+  if (!grid) return value;
+  const candidate = Number(nearestSortedValue(grid, value));
+  if (!Number.isFinite(candidate) || Math.abs(candidate - value) > maxSnapSeconds) return value;
+  return candidate;
+};

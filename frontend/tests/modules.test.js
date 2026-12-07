@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { filterLibraryItems, sortLibraryItems } from "../src/library.js";
-import { clampCustomLoopRange, moveCustomLoopRange, shouldRestartLoop } from "../src/loop-playback.js";
-import { mutateSectionDraft, normalizeSectionDraft } from "../src/section-editor.js";
+import { clampCustomLoopRange, moveCustomLoopRange, shouldRestartLoop, snapTimeToGrid } from "../src/loop-playback.js";
+import { mutateSectionDraft, normalizeSectionDraft, splitSectionAtBar } from "../src/section-editor.js";
 import { mediaSyncAction, planStemPlayback, stemGroupSyncAction } from "../src/playback-sync.js";
 import { formatBytes } from "../src/storage.js";
 import { extractWaveformPeaks } from "../src/waveform-peaks.js";
@@ -146,4 +146,21 @@ test("編集の区切りは小節数の比率でなく生成結果の時刻を�
   assert.equal(times[6], 20);
   assert.equal(nearestSectionBoundary(times, 11.9), 3);
   assert.deepEqual(sectionBoundaryTimes({ ...data, sectionBoundaryTimes: times, sections: [] }), times);
+});
+
+test("波形ドラッグ時刻を拍または小節頭へスナップする", () => {
+  const beats = [0.5, 1.0, 1.5, 2.0, 2.5];
+  const downbeats = [0.5, 2.5];
+  assert.equal(snapTimeToGrid(1.18, beats, downbeats), 1.0);
+  assert.equal(snapTimeToGrid(1.32, beats, downbeats), 1.5);
+  assert.equal(snapTimeToGrid(1.8, beats, downbeats, { snapToBar: true }), 2.5);
+  assert.equal(snapTimeToGrid(10.0, beats, downbeats), 10.0);
+});
+
+test("再生位置の小節が選択セクション内ならそこで分割し、外なら中央で分割する", () => {
+  const draft = [{ label: "verse", startBar: 1, endBar: 8 }];
+  const atPlayhead = splitSectionAtBar(draft, 0, 3);
+  assert.deepEqual(atPlayhead.map(s => [s.startBar, s.endBar]), [[1, 2], [3, 8]]);
+  const fallback = splitSectionAtBar(draft, 0, 1);
+  assert.deepEqual(fallback.map(s => [s.startBar, s.endBar]), [[1, 4], [5, 8]]);
 });

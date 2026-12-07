@@ -1,10 +1,11 @@
 import { countVoiceBeatAnchor, countVoiceSamples, normalizeVoicePitch } from './count-voice.js';
 import { clickRendererWorkletSource, normalizeClickPitch, normalizeClickSound } from './click-renderer-worklet-source.js';
 
-// Carry every part and the click as channels of ONE media file. Chromium's pitch
-// preservation moves audio transients relative to currentTime; an oscillator
-// scheduled from that clock cannot follow those moves. Channels in one decoder
-// share both the time stretch and every seek, without a device-specific offset.
+// Carry every part and one click-marker channel inside ONE 16-bit PCM media file.
+// Chromium's pitch preservation moves audio transients relative to currentTime;
+// a marker channel inside the same decoder stays phase-locked through every seek
+// and speed change, while the AudioWorklet synthesizes accented clicks and triggers
+// unstretched (1.0x) spoken counts cleanly at any playback speed.
 export const clickWave = sampleRate => {
   const wave = new Float32Array(Math.ceil(sampleRate * 0.055));
   let previous = 0, filtered = 0;
@@ -21,64 +22,59 @@ export const clickWave = sampleRate => {
   return wave;
 };
 
-export const alignedWav = async (buffer, beats, { tracks = [], counts = [], voicePitch = 'standard', signal, yieldTask = () => new Promise(resolve => setTimeout(resolve, 0)) } = {}) => {
+const floatToInt16 = value => {
+  const clamped = value >= 1 ? 1 : value <= -1 ? -1 : value;
+  return clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+};
+
+export const alignedWav = async (buffer, beats, { tracks = [], counts = [], signal, yieldTask = () => new Promise(resolve => setTimeout(resolve, 0)) } = {}) => {
   const { sampleRate, length } = buffer;
   const buffers = [buffer, ...tracks];
   if (buffers.some(track => track && track.sampleRate !== sampleRate)) throw new Error('サンプルレートが一致しません');
-  const channels = buffers.length * 2 + 2, bytesPerFrame = channels * 4;
+  // 2 stereo channels per track + 1 marker channel, encoded as 16-bit signed PCM.
+  const channels = buffers.length * 2 + 1, bytesPerFrame = channels * 2;
   const planes = buffers.flatMap(track => track ? [track.getChannelData(0), track.getChannelData(Math.min(1, track.numberOfChannels - 1))] : [null, null]);
   const header = new Uint8Array(44);
   const view = new DataView(header.buffer);
   const text = (offset, value) => [...value].forEach((char, i) => view.setUint8(offset + i, char.charCodeAt(0)));
   if (length * bytesPerFrame + 36 > 0xffffffff) throw new Error('音源が長すぎます');
   text(0, 'RIFF'); view.setUint32(4, 36 + length * bytesPerFrame, true); text(8, 'WAVE');
-  text(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 3, true); // IEEE float, no quantization of music
+  text(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); // 16-bit signed PCM
   view.setUint16(22, channels, true); view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * bytesPerFrame, true); view.setUint16(32, bytesPerFrame, true); view.setUint16(34, 32, true);
+  view.setUint32(28, sampleRate * bytesPerFrame, true); view.setUint16(32, bytesPerFrame, true); view.setUint16(34, 16, true);
   text(36, 'data'); view.setUint32(40, length * bytesPerFrame, true);
   const click = clickWave(sampleRate);
-  const positions = [...new Set(beats.filter(Number.isFinite).filter(t => t >= 0).map(t => Math.round(t * sampleRate)))].sort((a, b) => a - b);
-  const voices = countVoiceSamples(sampleRate, normalizeVoicePitch(voicePitch));
-  const numbers = new Map(beats.map((time, index) => [Math.round(time * sampleRate), counts[index]]));
-  // On a spoken count, the voiced syllable marks the beat. Keep the preceding
-  // consonant where there is room, including across PCM chunk boundaries.
-  const placements = positions.map((beat, index) => {
-    const count = numbers.get(beat);
-    const wordStart = beat - countVoiceBeatAnchor(count, sampleRate, voicePitch);
-    const position = Math.max(0, wordStart, positions[index - 1] ?? 0);
-    return { position, skip: position - wordStart, wave: voices[count] };
+  const beatCountByFrame = new Map();
+  const frameSet = new Set();
+  beats.forEach((time, index) => {
+    if (!Number.isFinite(time) || time < 0) return;
+    const frame = Math.round(time * sampleRate);
+    frameSet.add(frame);
+    if (!beatCountByFrame.has(frame)) beatCountByFrame.set(frame, Number(counts[index]) || 0);
   });
-  const events = placements.map((event, index) => {
-    const end = placements[index + 1]?.position ?? length;
-    const remaining = (event.wave?.length ?? 0) - event.skip;
-    return { ...event, length: Math.max(0, Math.min(remaining, end - event.position)) };
-  });
+  const positions = [...frameSet].sort((a, b) => a - b);
   const chunks = [header];
-  let voiceIndex = 0;
   let beatIndex = 0;
-  // Small chunks yield to controls while preparing a long track. Blob copies
-  // these chunks; do not retain full decoded tracks after preparation.
+  // Small chunks yield to controls while preparing a long track.
   for (let start = 0; start < length; start += sampleRate) {
     signal?.throwIfAborted();
     const count = Math.min(sampleRate, length - start);
-    const samples = new Float32Array(count * channels);
+    const samples = new Int16Array(count * channels);
     for (let channel = 0; channel < planes.length; channel++) {
       const plane = planes[channel];
       if (!plane) continue;
-      for (let i = 0; i < count; i++) samples[i * channels + channel] = plane[start + i] ?? 0;
+      for (let i = 0; i < count; i++) samples[i * channels + channel] = floatToInt16(plane[start + i] ?? 0);
     }
     while (beatIndex < positions.length && positions[beatIndex] + click.length <= start) beatIndex++;
     for (let j = beatIndex; j < positions.length && positions[j] < start + count; j++) {
-      const offset = positions[j] - start;
-      for (let k = Math.max(0, -offset); k < click.length && offset + k < count; k++) samples[(offset + k) * channels + channels - 2] += click[k];
-    }
-    while (voiceIndex < events.length && events[voiceIndex].position + events[voiceIndex].length <= start) voiceIndex++;
-    for (let j = voiceIndex; j < events.length && events[j].position < start + count; j++) {
-      const event = events[j], offset = event.position - start;
-      for (let k = Math.max(0, -offset); k < event.length && offset + k < count; k++) {
-      const fade = Math.min(1, (event.length - k) / (sampleRate * .005),
-        event.skip ? k / (sampleRate * .002) : 1);
-      samples[(offset + k) * channels + channels - 1] = event.wave[event.skip + k] * fade;
+      const frame = positions[j];
+      const offset = frame - start;
+      // Encode downbeat accent in the marker amplitude (1.0 for beat 1, 0.45 otherwise).
+      const markerGain = beatCountByFrame.get(frame) === 1 ? 1.0 : 0.45;
+      for (let k = Math.max(0, -offset); k < click.length && offset + k < count; k++) {
+        const idx = (offset + k) * channels + channels - 1;
+        const mixed = samples[idx] / 32768 + click[k] * markerGain;
+        samples[idx] = floatToInt16(mixed);
       }
     }
     chunks.push(samples);
@@ -99,13 +95,12 @@ export const loadClickRenderer = ctx => {
 
 // The stem "players" below are gain controls over the same media, not separate
 // decoders. Their time/seek/rate always comes from that one transport.
-export const connectAlignedOutput = (ctx, source, media, stems = []) => {
-  const splitter = ctx.createChannelSplitter(4 + stems.length * 2);
+export const connectAlignedOutput = (ctx, source, media, stems = [], { beats = [], counts = [], voicePitch = 'standard' } = {}) => {
+  const channelCount = 3 + stems.length * 2;
+  const splitter = ctx.createChannelSplitter(channelCount);
   const clickRenderer = new AudioWorkletNode(ctx, 'click-renderer', { outputChannelCount: [1] });
   const click = ctx.createGain(); click.gain.value = 0;
-  const tickGain = ctx.createGain(), voiceGain = ctx.createGain();
-  voiceGain.gain.value = 0;
-  const nodes = [splitter, clickRenderer, tickGain, voiceGain, click], removals = [], players = {};
+  const nodes = [splitter, clickRenderer, click], removals = [], players = {};
   source.connect(splitter);
   const musicGain = track => {
     const stereo = ctx.createChannelMerger(2), gain = ctx.createGain();
@@ -127,7 +122,8 @@ export const connectAlignedOutput = (ctx, source, media, stems = []) => {
     const apply = () => { gain.gain.value = partMuted || partPaused ? 0 : partVolume; };
     Object.defineProperties(player, {
       src: { configurable: true, get: () => url },
-      currentTime: { configurable: true, get: () => media.currentTime, set: value => { if (Math.abs(media.currentTime - value) > 0.005) media.currentTime = value; } },
+      // All stems share one transport; never let legacy sync shims seek the master backwards.
+      currentTime: { configurable: true, get: () => media.currentTime, set: () => {} },
       duration: { configurable: true, get: () => media.duration },
       playbackRate: { configurable: true, get: () => media.playbackRate, set: value => { if (media.playbackRate !== value) media.playbackRate = value; } },
       seeking: { configurable: true, get: () => media.seeking },
@@ -140,31 +136,87 @@ export const connectAlignedOutput = (ctx, source, media, stems = []) => {
     player.play = () => { if (unavailable) return Promise.reject(new Error('Stem unavailable')); partPaused = false; apply(); return Promise.resolve(); };
     player.pause = () => { partPaused = true; apply(); };
     player.load = () => {};
-    for (const name of ['seeking', 'seeked', 'canplay']) {
-      const forward = () => player.dispatchEvent(new Event(name));
-      media.addEventListener(name, forward); removals.push(() => media.removeEventListener(name, forward));
+    for (const eventName of ['seeking', 'seeked', 'canplay']) {
+      const forward = () => player.dispatchEvent(new Event(eventName));
+      media.addEventListener(eventName, forward); removals.push(() => media.removeEventListener(eventName, forward));
     }
     apply(); players[name] = player;
   });
-  splitter.connect(clickRenderer, 2 + stems.length * 2); clickRenderer.connect(tickGain); tickGain.connect(click);
-  splitter.connect(voiceGain, 3 + stems.length * 2); voiceGain.connect(click);
+  splitter.connect(clickRenderer, channelCount - 1);
+  clickRenderer.connect(click);
   click.connect(ctx.destination);
-  const setPlaybackRate = playbackRate => clickRenderer.port.postMessage({ playbackRate });
+
+  let lastRate = null;
+  let lastSound = null;
+  let lastPitch = null;
+  let lastVoicePitch = null;
+
+  const postVoiceAssets = pitch => {
+    const normalized = normalizeVoicePitch(pitch);
+    if (normalized === lastVoicePitch) return;
+    lastVoicePitch = normalized;
+    const samples = countVoiceSamples(ctx.sampleRate, normalized);
+    const anchors = {};
+    for (let n = 1; n <= 12; n++) anchors[n] = countVoiceBeatAnchor(n, ctx.sampleRate, normalized);
+    clickRenderer.port.postMessage({ voiceSamples: samples, voiceAnchors: anchors });
+  };
+
+  clickRenderer.port.postMessage({ beats: [...beats], counts: [...counts] });
+  postVoiceAssets(voicePitch);
+
+  const syncMediaClock = () => {
+    clickRenderer.port.postMessage({
+      mediaTime: media.currentTime || 0,
+      mediaPlaying: !media.paused && !media.ended,
+    });
+  };
+  for (const eventName of ['play', 'pause', 'ended', 'seeked', 'ratechange']) {
+    media.addEventListener(eventName, syncMediaClock);
+    removals.push(() => media.removeEventListener(eventName, syncMediaClock));
+  }
+
+  const setPlaybackRate = playbackRate => {
+    const rate = Number(playbackRate) || 1;
+    if (rate === lastRate) return;
+    lastRate = rate;
+    clickRenderer.port.postMessage({ playbackRate: rate, mediaTime: media.currentTime || 0 });
+  };
   const setClickSound = clickSound => {
     const sound = normalizeClickSound(clickSound);
-    const isVoice = sound === 'voice';
-    tickGain.gain.value = isVoice ? 0 : 1;
-    voiceGain.gain.value = isVoice ? 1 : 0;
+    if (sound === lastSound) return;
+    lastSound = sound;
     clickRenderer.port.postMessage({ clickSound: sound });
   };
-  const setClickPitch = clickPitch => clickRenderer.port.postMessage({ clickPitch: normalizeClickPitch(clickPitch) });
+  const setClickPitch = clickPitch => {
+    const pitch = normalizeClickPitch(clickPitch);
+    if (pitch === lastPitch) return;
+    lastPitch = pitch;
+    clickRenderer.port.postMessage({ clickPitch: pitch });
+  };
+  const setVoicePitch = nextVoicePitch => postVoiceAssets(nextVoicePitch);
+  const triggerManualClick = ({ isDownbeat = false, count = 1 } = {}) => {
+    clickRenderer.port.postMessage({ triggerManual: { isDownbeat, count } });
+  };
+  const stopClick = () => clickRenderer.port.postMessage({ stop: true });
+
   setPlaybackRate(media.playbackRate || 1);
-  return { click, players, setPlaybackRate, setClickSound, setClickPitch, destroy() {
-    removals.forEach(remove => remove());
-    for (const player of Object.values(players)) player.pause();
-    for (const node of nodes) node.disconnect();
-    clickRenderer.port.close();
-    delete media.volume; delete media.muted;
-    media.volume = volume; media.muted = muted;
-  } };
+  return {
+    click,
+    players,
+    setPlaybackRate,
+    setClickSound,
+    setClickPitch,
+    setVoicePitch,
+    triggerManualClick,
+    stopClick,
+    syncMediaClock,
+    destroy() {
+      removals.forEach(remove => remove());
+      for (const player of Object.values(players)) player.pause();
+      for (const node of nodes) node.disconnect();
+      clickRenderer.port.close();
+      delete media.volume; delete media.muted;
+      media.volume = volume; media.muted = muted;
+    },
+  };
 };

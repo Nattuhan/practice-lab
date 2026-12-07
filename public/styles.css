@@ -4705,7 +4705,9 @@ select:focus,
   }
 
   body.video-fullscreen-mode #player-card > .sec-header-row,
-  body.video-fullscreen-mode #player-card > .sections {
+  body.video-fullscreen-mode #player-card > .sections,
+  body.video-fullscreen-mode #player-card > .speed-trainer-bar,
+  body.video-fullscreen-mode #player-card > .timing-notice {
     display: none;
   }
 }
@@ -4771,8 +4773,8 @@ select:focus,
   .transport-bar { display: block; }
   .transport-controls {
     display: grid;
-    grid-template-columns: 1.15fr repeat(4, 1fr);
-    gap: 6px;
+    grid-template-columns: 44px repeat(2, minmax(34px, 1fr)) minmax(64px, auto) repeat(3, minmax(34px, 1fr));
+    gap: 4px;
   }
   .transport-controls .t-sep { display: none; }
   .volume-controls,
@@ -4958,3 +4960,154 @@ body.column-resizing, body.column-resizing * { cursor: col-resize !important; us
 .bpm-info { display: flex; flex-direction: column; gap: 3px; }
 .bpm-meter, .bpm-tempo-range { font-size: var(--type-ui); color: var(--gray-6); }
 .bpm-meter { padding-left: 3px; }
+.bpm-origin {
+  font-family: var(--mono);
+  font-size: var(--type-ui);
+  color: var(--gray-6);
+  padding-left: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.t-btn.counting-in {
+  border-color: var(--orange);
+  background: var(--orange-bg);
+  color: var(--orange);
+}
+
+.bar-counter {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  font-variant-numeric: tabular-nums;
+}
+.bar-sep {
+  color: var(--gray-5);
+  font-weight: 400;
+}
+
+.beat-stat {
+  display: inline-flex;
+  align-items: center;
+  padding-inline: 12px;
+}
+.beat-leds {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.beat-led {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: #2e2e2e;
+  border: 1px solid #3d3d3d;
+  transition: background 0.04s, border-color 0.04s;
+}
+.beat-led.accent {
+  width: 10px;
+  height: 10px;
+}
+.beat-led.active {
+  background: #e6e6e6;
+  border-color: #f2f2f2;
+}
+.beat-led.accent.active {
+  background: var(--orange);
+  border-color: var(--orange);
+}
+
+.speed-trainer-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--gray-3);
+  background: var(--gray-1);
+  font-size: var(--type-ui);
+  color: var(--gray-7);
+}
+.speed-trainer-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--orange);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.speed-trainer-title svg {
+  width: 14px;
+  height: 14px;
+}
+.speed-trainer-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--gray-6);
+  white-space: nowrap;
+}
+.speed-trainer-field select {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--gray-4);
+  border-radius: var(--r);
+  background: var(--gray-2);
+  color: var(--gray-9);
+  font-family: var(--mono);
+  font-size: var(--type-ui);
+}
+.speed-trainer-lap {
+  margin-left: auto;
+  padding: 2px 8px;
+  border: 1px solid var(--gray-4);
+  border-radius: var(--r);
+  background: var(--gray-2);
+  color: var(--gray-9);
+  font-family: var(--mono);
+  font-size: var(--type-ui);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.timing-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--gray-3);
+  border-left: 2px solid #d4a459;
+  background: #1b1915;
+  color: var(--gray-8);
+  font-size: var(--type-ui);
+}
+.timing-notice svg {
+  width: 15px;
+  height: 15px;
+  color: #d4a459;
+  flex-shrink: 0;
+}
+.timing-notice-text {
+  color: var(--gray-7);
+}
+.timing-notice-jumps {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+.timing-notice-jump {
+  min-height: 28px;
+  padding: 2px 8px;
+  border: 1px solid var(--gray-4);
+  border-radius: var(--r);
+  background: var(--gray-2);
+  color: var(--gray-9);
+  font-family: var(--mono);
+  font-size: var(--type-ui);
+  cursor: pointer;
+}
+.timing-notice-jump:hover {
+  border-color: var(--orange);
+  color: var(--orange);
+}

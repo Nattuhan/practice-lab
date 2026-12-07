@@ -4,8 +4,8 @@ import { audibleOpeningStart } from './opening-audio.js';
 import { RegionsPlugin, WaveSurfer, renderIcons } from "./vendor.js";
 import { createAppDialog } from "./app-dialog.js";
 import { filterLibraryItems, sortLibraryItems } from "./library.js";
-import { clampCustomLoopRange, moveCustomLoopRange, shouldRestartLoop } from "./loop-playback.js";
-import { mutateSectionDraft, normalizeSectionDraft, sectionBoundaryTimes, nearestSectionBoundary } from "./section-editor.js";
+import { clampCustomLoopRange, moveCustomLoopRange, shouldRestartLoop, snapTimeToGrid } from "./loop-playback.js";
+import { mutateSectionDraft, normalizeSectionDraft, sectionBoundaryTimes, nearestSectionBoundary, splitSectionAtBar } from "./section-editor.js";
 import { formatBytes } from "./storage.js";
 import { extractWaveformPeaks } from "./waveform-peaks.js";
 import { mediaSyncAction, planStemPlayback } from "./playback-sync.js";
@@ -16,7 +16,7 @@ import { videoClickAction } from "./video-gestures.js";
 import { acceptsPlaybackShortcuts } from "./playback-shortcuts.js";
 import { jobElapsedSeconds, queueItemClass } from "./job-status.js";
 import { initColumnResize } from "./column-resize.js";
-import { tempoAtTime, tempoRange, meterAtTime } from "./tempo-display.js";
+import { tempoAtTime, tempoRange, meterAtTime, beatPositionAtTime } from "./tempo-display.js";
 
 const lucide = { createIcons: renderIcons };
 
@@ -161,6 +161,8 @@ const SELECTORS = {
   btnScoreExtractor: document.getElementById("btn-score-extractor"),
   btnLoop: document.getElementById("btn-loop"),
   btnMetro: document.getElementById("btn-metro"),
+  btnCountIn: document.getElementById("btn-count-in"),
+  btnSpeedTrainer: document.getElementById("btn-speed-trainer"),
   btnPlay: document.getElementById("btn-play"),
   btnRestart: document.getElementById("btn-restart"),
   sections: document.getElementById("sections"),
@@ -183,9 +185,19 @@ const SELECTORS = {
   btnSaveSections: document.getElementById("btn-save-sections"),
   btnRestoreSections: document.getElementById("btn-restore-sections"),
   metaBpm: document.getElementById("meta-bpm"),
+  metaBpmOrigin: document.getElementById("meta-bpm-origin"),
   metaTempoRange: document.getElementById("meta-tempo-range"),
   metaMeter: document.getElementById("meta-meter"),
+  metaBarCur: document.getElementById("meta-bar-cur"),
   metaBars: document.getElementById("meta-bars"),
+  beatIndicator: document.getElementById("beat-indicator"),
+  beatLeds: document.getElementById("beat-leds"),
+  speedTrainerBar: document.getElementById("speed-trainer-bar"),
+  speedTrainerStep: document.getElementById("speed-trainer-step"),
+  speedTrainerRepeats: document.getElementById("speed-trainer-repeats"),
+  speedTrainerTarget: document.getElementById("speed-trainer-target"),
+  speedTrainerLap: document.getElementById("speed-trainer-lap"),
+  timingNotice: document.getElementById("timing-notice"),
   loopInfo: document.getElementById("loop-info"),
   btnClearRange: document.getElementById("btn-clear-range"),
   timeCur: document.getElementById("time-cur"),
@@ -316,6 +328,11 @@ const trackedJobs = new Map();
 let selectedIdxs = new Set();
 let loopOn = false;
 let metroOn = false;
+let countInOn = false;
+let countInRun = null;
+let speedTrainer = { enabled: false, step: 0.05, repeats: 2, target: 1 };
+let speedTrainerLap = 0;
+let lastBeatUiKey = "";
 let autoNextOn = false;
 let playingIdx = -1;
 let audioAvailable = true;
@@ -982,12 +999,21 @@ const versionedVideoUrl = url => {
 
 const sessionAssets = session => {
   const hasExplicitVideo = !!session?.assets && Object.prototype.hasOwnProperty.call(session.assets, "video");
-  const localStems = session?.assets?.stems
-    ? Object.fromEntries(STEM_NAMES.map(stem => [stem, `stems/${session.id}/${stem}.mp3`]))
+  const rawAudio = typeof session?.assets?.audio === "string" && !/^https?:\/\//i.test(session.assets.audio)
+    ? session.assets.audio
+    : `audio/${session.id}.mp3`;
+  const rawStems = session?.assets?.stems;
+  const localStems = rawStems
+    ? Object.fromEntries(STEM_NAMES.map(stem => {
+      const configured = typeof rawStems[stem] === "string" && !/^https?:\/\//i.test(rawStems[stem])
+        ? rawStems[stem]
+        : `stems/${session.id}/${stem}.mp3`;
+      return [stem, configured];
+    }))
     : null;
   return {
     result: `results/${session.id}.json`,
-    audio: `audio/${session.id}.mp3`,
+    audio: rawAudio,
     video: hasExplicitVideo && !session.assets.video
       ? ""
       : versionedVideoUrl(`video/${session.id}.mp4`),
@@ -1312,7 +1338,53 @@ const preserveMediaPitch = media => {
   media.webkitPreservesPitch = true;
 };
 
-const applyPlaybackRate = value => {
+const normalizeSpeedTrainer = raw => ({
+  enabled: Boolean(raw?.enabled),
+  step: [0.05, 0.1].includes(Number(raw?.step)) ? Number(raw.step) : 0.05,
+  repeats: [1, 2, 4].includes(Number(raw?.repeats)) ? Number(raw.repeats) : 2,
+  target: [0.8, 0.9, 1].includes(Number(raw?.target)) ? Number(raw.target) : 1,
+});
+
+const updateSpeedTrainerUI = () => {
+  if (SELECTORS.btnSpeedTrainer) {
+    SELECTORS.btnSpeedTrainer.classList.toggle("active", speedTrainer.enabled);
+    SELECTORS.btnSpeedTrainer.setAttribute("aria-pressed", String(speedTrainer.enabled));
+  }
+  if (SELECTORS.speedTrainerBar) {
+    SELECTORS.speedTrainerBar.hidden = !speedTrainer.enabled;
+  }
+  if (SELECTORS.speedTrainerStep) SELECTORS.speedTrainerStep.value = String(speedTrainer.step);
+  if (SELECTORS.speedTrainerRepeats) SELECTORS.speedTrainerRepeats.value = String(speedTrainer.repeats);
+  if (SELECTORS.speedTrainerTarget) SELECTORS.speedTrainerTarget.value = String(speedTrainer.target);
+  if (SELECTORS.speedTrainerLap) {
+    SELECTORS.speedTrainerLap.textContent = playbackRate >= speedTrainer.target - 0.001
+      ? "目標達成"
+      : `${speedTrainerLap}/${speedTrainer.repeats}周`;
+  }
+};
+
+const resetSpeedTrainerLap = () => {
+  speedTrainerLap = 0;
+  updateSpeedTrainerUI();
+};
+
+const advanceSpeedTrainerLap = () => {
+  if (!speedTrainer.enabled || !loopOn) return;
+  if (playbackRate >= speedTrainer.target - 0.001) {
+    updateSpeedTrainerUI();
+    return;
+  }
+  speedTrainerLap += 1;
+  if (speedTrainerLap >= speedTrainer.repeats) {
+    speedTrainerLap = 0;
+    const nextRate = Math.min(speedTrainer.target, Math.round((playbackRate + speedTrainer.step) * 100) / 100);
+    applyPlaybackRate(nextRate, { fromTrainer: true });
+    return;
+  }
+  updateSpeedTrainerUI();
+};
+
+const applyPlaybackRate = (value, { fromTrainer = false } = {}) => {
   playbackRate = clampPlaybackRate(value);
   SELECTORS.playbackRate.value = playbackRate.toFixed(2);
   SELECTORS.playbackRateVal.textContent = formatPlaybackRate(playbackRate);
@@ -1323,6 +1395,9 @@ const applyPlaybackRate = value => {
   SELECTORS.videoPlayer.playbackRate = playbackRate;
   syncStemPlayers(ws?.getCurrentTime?.() ?? 0);
   updateAlignedClickOutput();
+  updateBpmReading();
+  if (!fromTrainer) resetSpeedTrainerLap();
+  else updateSpeedTrainerUI();
 };
 
 const nudgePlaybackRate = delta => {
@@ -1431,6 +1506,7 @@ const renderPresentation = () => {
   SELECTORS.timeCur.textContent = fmt(presentationTime);
   SELECTORS.timeCur.dataset.seconds = String(presentationTime);
   updateBpmReading(presentationTime);
+  updateBeatIndicator(presentationTime);
   updatePlayingRow(presentationTime);
   renderPresentationProgress(ws, presentationTime);
   const transition = Math.abs(presentationDelay - previousDelay) > 0.04
@@ -1468,6 +1544,7 @@ const toggleVideoFullscreen = () => {
 const setActiveTab = tab => {
   const scoreActive = tab === "score";
   currentFeature = scoreActive ? "score" : "structure";
+  if (scoreActive) cancelCountIn();
   if (scoreActive && ws?.isPlaying()) ws.pause();
   SELECTORS.tabStructure.classList.toggle("active", !scoreActive);
   SELECTORS.tabScore.classList.toggle("active", scoreActive);
@@ -2041,16 +2118,23 @@ const updateAlignedClickOutput = () => {
   const reference = audiblePlaybackClock().media;
   const volume = metroOn ? Number(SELECTORS.volMetro.value) / 100 : 0;
   for (const [media, output] of alignedOutputs) {
-    output.click.gain.value = media === reference ? volume : 0;
+    if (!countInRun) output.click.gain.value = media === reference ? volume : 0;
     output.setPlaybackRate(playbackRate);
     output.setClickSound(clickSound);
     output.setClickPitch(clickPitch);
+    output.setVoicePitch?.(voicePitch);
   }
+};
+const stopAlignedClicks = () => {
+  for (const output of alignedOutputs.values()) output.stopClick?.();
 };
 const startMetro = () => updateAlignedClickOutput();
 // Pausing/seeking the one media source stops its click samples as well.
 // Muting until a later JS "playing" event would drop a click at a loop start.
-const stopMetro = () => updateAlignedClickOutput();
+const stopMetro = ({ cut = false } = {}) => {
+  updateAlignedClickOutput();
+  if (cut) stopAlignedClicks();
+};
 setInterval(() => {
   if (!ws?.isPlaying()) return;
   const { media, name } = audiblePlaybackClock();
@@ -2091,13 +2175,15 @@ const seekAudio = (targetTime, { respectLoopRange = true, loopTransition = false
     const loopRange = getLoopRange();
     if (loopRange && clampedTime < loopRange.start) clampedTime = loopRange.start;
   }
-  stopMetro();
+  cancelCountIn({ restoreGain: false });
+  stopMetro({ cut: true });
   loopPresentationSeek = loopTransition;
   if (!loopTransition) {
     presentationClock.reset(performance.now(), clampedTime);
     syncVideoToAudio(clampedTime, { force: true });
   }
   ws.seekTo(clampedTime / duration);
+  alignedOutputs.get(ws.getMediaElement())?.syncMediaClock?.(clampedTime);
   syncStemPlayers(clampedTime, { force: true });
 };
 
@@ -2200,28 +2286,94 @@ const updatePlaybackModeButtons = () => {
     button.classList.toggle("active", metroOn);
     button.setAttribute("aria-pressed", String(metroOn));
   }
+  if (SELECTORS.btnCountIn) {
+    SELECTORS.btnCountIn.classList.toggle("active", countInOn);
+    SELECTORS.btnCountIn.setAttribute("aria-pressed", String(countInOn));
+  }
+  updateSpeedTrainerUI();
 };
 
 const canPlayAudio = () => !!ws && audioAvailable && audioReady;
 
+const cancelCountIn = ({ restoreGain = true } = {}) => {
+  if (!countInRun) return;
+  clearTimeout(countInRun.timerId);
+  countInRun = null;
+  for (const button of [SELECTORS.btnPlay, SELECTORS.btnFsPlay, SELECTORS.btnCountIn]) {
+    button?.classList.remove("counting-in");
+  }
+  if (restoreGain) {
+    updateAlignedClickOutput();
+    stopAlignedClicks();
+  }
+};
+
+const playWithCountIn = (startTime = null) => {
+  if (!canPlayAudio()) return;
+  getCtx();
+  cancelCountIn({ restoreGain: false });
+  if (!countInOn || ws.isPlaying()) {
+    if (startTime !== null) seekAudio(startTime);
+    updateAlignedClickOutput();
+    ws.play();
+    return;
+  }
+  if (startTime !== null) seekAudio(startTime);
+  const targetTime = ws.getCurrentTime();
+  const meter = meterAtTime(currentData, targetTime) || 4;
+  const baseBpm = tempoAtTime(currentData, targetTime) || Number(currentData?.bpm) || 120;
+  const effectiveBpm = Math.max(30, baseBpm * playbackRate);
+  const stepMs = 60000 / effectiveBpm;
+  const output = alignedOutputs.get(ws.getMediaElement());
+  const vol = Math.max(0.25, Number(SELECTORS.volMetro.value) / 100);
+  if (output) output.click.gain.value = vol;
+  const token = {};
+  countInRun = { token, timerId: 0 };
+  for (const button of [SELECTORS.btnPlay, SELECTORS.btnFsPlay, SELECTORS.btnCountIn]) {
+    button?.classList.add("counting-in");
+  }
+  const step = beatIndex => {
+    if (!countInRun || countInRun.token !== token) return;
+    if (beatIndex >= meter) {
+      cancelCountIn({ restoreGain: false });
+      updateAlignedClickOutput();
+      ws?.play();
+      return;
+    }
+    output?.triggerManualClick?.({ isDownbeat: beatIndex === 0, count: beatIndex + 1 });
+    updateBeatIndicator(targetTime, { override: { bar: 0, totalBars: currentData?.total_bars || 0, beat: beatIndex + 1, meter } });
+    countInRun.timerId = setTimeout(() => step(beatIndex + 1), stepMs);
+  };
+  step(0);
+};
+
 const togglePlayback = () => {
+  if (countInRun) {
+    cancelCountIn();
+    return;
+  }
   if (!ws || (!ws.isPlaying() && !canPlayAudio())) return;
   getCtx();
   if (ws.isPlaying()) {
     ws.pause();
     return;
   }
-  ws.play();
+  playWithCountIn();
 };
 
-const playFromTime = time => {
+const playFromTime = (time, { countIn = false } = {}) => {
   if (!canPlayAudio()) return;
   getCtx();
+  if (countIn) {
+    playWithCountIn(time);
+    return;
+  }
+  cancelCountIn({ restoreGain: false });
   seekAudio(time);
   ws.play();
 };
 
-const playFromBeginning = () => playFromTime(0);
+const playFromBeginning = () => playFromTime(0, { countIn: countInOn });
 
 const seekVideoByClickSide = event => {
   if (!ws) return;
@@ -2255,13 +2407,82 @@ const handleVideoClick = event => {
   }, 240);
 };
 
+const formatBpmNumber = value => {
+  const rounded = Math.round(value * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+};
+
 const updateBpmReading = (time = ws?.getCurrentTime?.() || 0) => {
   if (!currentData) return;
-  const value = tempoAtTime(currentData, time);
-  SELECTORS.metaBpm.textContent = Number.isInteger(value) ? String(value) : value.toFixed(1);
+  const base = tempoAtTime(currentData, time);
+  const slowed = playbackRate < 0.999;
+  const shown = slowed ? base * playbackRate : base;
+  SELECTORS.metaBpm.textContent = slowed
+    ? formatBpmNumber(shown)
+    : (Number.isInteger(base) ? String(base) : base.toFixed(1));
+  if (SELECTORS.metaBpmOrigin) {
+    SELECTORS.metaBpmOrigin.hidden = !slowed || !(base > 0);
+    SELECTORS.metaBpmOrigin.textContent = slowed && base > 0 ? `原曲 ${formatBpmNumber(base)}` : "";
+  }
   const meter = meterAtTime(currentData, time);
   SELECTORS.metaMeter.hidden = !meter;
   SELECTORS.metaMeter.textContent = meter ? `${meter}拍子` : "";
+};
+
+const updateBeatIndicator = (time = presentationTime, { override = null } = {}) => {
+  if (!SELECTORS.beatLeds || !SELECTORS.metaBarCur) return;
+  const pos = override || beatPositionAtTime(currentData, time);
+  if (!pos) {
+    if (lastBeatUiKey !== "none") {
+      lastBeatUiKey = "none";
+      SELECTORS.metaBarCur.textContent = "-";
+      SELECTORS.beatLeds.innerHTML = "";
+    }
+    return;
+  }
+  const key = `${pos.bar}:${pos.beat}:${pos.meter}`;
+  if (key === lastBeatUiKey) return;
+  lastBeatUiKey = key;
+  SELECTORS.metaBarCur.textContent = pos.bar > 0 ? String(pos.bar) : "-";
+  const count = Math.max(2, Math.min(12, pos.meter));
+  if (SELECTORS.beatLeds.childElementCount !== count) {
+    SELECTORS.beatLeds.innerHTML = Array.from({ length: count }, (_, i) => (
+      `<span class="beat-led${i === 0 ? " accent" : ""}"></span>`
+    )).join("");
+  }
+  Array.from(SELECTORS.beatLeds.children).forEach((led, idx) => {
+    led.classList.toggle("active", idx + 1 === pos.beat);
+  });
+};
+
+const renderTimingNotice = data => {
+  if (!SELECTORS.timingNotice) return;
+  const conflicts = Array.isArray(data?.beatPhaseConflicts) ? data.beatPhaseConflicts : [];
+  const fallback = Boolean(data?.tempoFallback);
+  if (!conflicts.length && !fallback) {
+    SELECTORS.timingNotice.hidden = true;
+    SELECTORS.timingNotice.innerHTML = "";
+    return;
+  }
+  const parts = [];
+  if (fallback) parts.push("テンポ変化が大きいため可変テンポで解析しました");
+  if (conflicts.length) parts.push(`拍の位相が不安定な区間があります（${conflicts.length}箇所）`);
+  const jumps = conflicts.slice(0, 3).map(item => {
+    const start = Number(item?.start);
+    const end = Number(item?.end);
+    if (!Number.isFinite(start)) return "";
+    const label = Number.isFinite(end) && end > start ? `${fmt(start)}–${fmt(end)}` : fmt(start);
+    return `<button class="timing-notice-jump" type="button" data-seek-time="${start}">${escapeHtml(label)}</button>`;
+  }).filter(Boolean).join("");
+  SELECTORS.timingNotice.innerHTML = `<i data-lucide="alert-triangle" aria-hidden="true"></i><span class="timing-notice-text">${escapeHtml(parts.join(" · "))}</span>${jumps ? `<span class="timing-notice-jumps">${jumps}</span>` : ""}`;
+  SELECTORS.timingNotice.hidden = false;
+  SELECTORS.timingNotice.querySelectorAll("[data-seek-time]").forEach(button => {
+    button.onclick = () => {
+      const target = Number(button.dataset.seekTime);
+      if (Number.isFinite(target) && canPlayAudio()) seekAudio(target, { respectLoopRange: false });
+    };
+  });
+  lucide.createIcons();
 };
 
 const applyBpmDisplay = () => {
@@ -2287,7 +2508,7 @@ const applyBpmDisplay = () => {
     const meta = row.querySelector(".si-meta");
     if (meta) {
       const date = row.dataset.date || "";
-      const bpmText = range ? range.join("–") : SELECTORS.metaBpm.textContent;
+      const bpmText = range ? range.join("–") : getDisplayBpm(currentData);
       meta.innerHTML = `♩${escapeHtml(bpmText)}${date ? ` · ${escapeHtml(date)}` : ""}${currentTags.length ? ` · <span class="si-tags">${escapeHtml(currentTags.join(" / "))}</span>` : ""}`;
     }
   });
@@ -2900,7 +3121,6 @@ const saveSettings = async () => {
   SELECTORS.settingsSave.disabled = true;
   SELECTORS.settingsSaveStatus.textContent = "設定を保存しています...";
   try {
-    const previousVoicePitch = voicePitch;
     clickSound = normalizeClickSound(SELECTORS.settingsClickSound.value);
     clickPitch = normalizeClickPitch(SELECTORS.settingsClickPitch.value);
     voicePitch = normalizeVoicePitch(SELECTORS.settingsVoicePitch.value);
@@ -2909,7 +3129,6 @@ const saveSettings = async () => {
     saveCfg("voicePitch", voicePitch);
     flushDesktopCfg();
     updateAlignedClickOutput();
-    if (voicePitch !== previousVoicePitch && currentData) void rebuildAlignedClicks();
 
     let restarting = false;
     const desktop = window.practiceLabDesktop;
@@ -3079,15 +3298,28 @@ const getWaveformTimeFromClientX = clientX => {
   return (ws.getDuration() || 0) * ratio;
 };
 
-const getMovedLoopRange = (drag, clientX) => {
+const snapWaveformDragTime = (rawTime, event) => {
+  if (event?.altKey) return rawTime;
+  return snapTimeToGrid(rawTime, currentData?.beats, currentData?.downbeats, {
+    snapToBar: Boolean(event?.shiftKey),
+  });
+};
+
+const getMovedLoopRange = (drag, clientX, event) => {
   const duration = ws?.getDuration() ?? 0;
   const delta = getWaveformTimeFromClientX(clientX) - drag.startTime;
-  return moveCustomLoopRange({ start: drag.rangeStart, end: drag.rangeEnd }, delta, duration);
+  const moved = moveCustomLoopRange({ start: drag.rangeStart, end: drag.rangeEnd }, delta, duration);
+  if (!moved || event?.altKey) return moved;
+  const length = moved.end - moved.start;
+  const snappedStart = snapWaveformDragTime(moved.start, event);
+  const clampedStart = Math.min(Math.max(0, snappedStart), Math.max(0, duration - length));
+  return { start: clampedStart, end: clampedStart + length, kind: "custom" };
 };
 
 const clearCustomLoopRange = ({ clearSelection = false } = {}) => {
   customLoopRange = null;
   if (clearSelection) selectedIdxs.clear();
+  resetSpeedTrainerLap();
   renderCustomLoopRange();
   updateSelectionUI();
 };
@@ -3107,6 +3339,7 @@ const applySectionLoopRange = indexes => {
     kind: "custom",
     labels: sorted.map(sectionIndex => currentData.sections[sectionIndex].label),
   };
+  resetSpeedTrainerLap();
   renderCustomLoopRange();
   updateSelectionUI();
 };
@@ -3120,6 +3353,7 @@ const applyCustomLoopRange = (start, end) => {
   }
   selectedIdxs = new Set();
   customLoopRange = range;
+  resetSpeedTrainerLap();
   if (!loopOn) {
     loopOn = true;
     saveCfg("loop", true);
@@ -3186,7 +3420,28 @@ const initVideoPlayer = videoUrl => {
   };
 };
 
+const renderWaveformRegions = () => {
+  if (!ws || !currentData?.sections?.length) return;
+  const regionsPlugin = ws.getActivePlugins?.()[0];
+  if (!regionsPlugin) return;
+  regionsPlugin.clearRegions?.();
+  const duration = ws.getDuration() || currentData.duration || 0;
+  for (const section of currentData.sections) {
+    const color = secColor(section.label);
+    regionsPlugin.addRegion({
+      start: section.start_time,
+      end: Math.min(section.end_time, duration),
+      content: localizeSectionLabel(section.label),
+      color: rgba(color, 0.15),
+      drag: false,
+      resize: false,
+    });
+  }
+};
+
 const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateStems = false } = {}) => {
+  cancelCountIn({ restoreGain: false });
+  lastBeatUiKey = "";
   playbackRawAssets = { audio: audioUrl, video: videoUrl, stems: stemAssets };
   audioPreparation?.abort();
   const preparation = new AbortController();
@@ -3207,7 +3462,7 @@ const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateS
   for (const output of alignedOutputs.values()) output.destroy();
   alignedOutputs.clear();
   if (ws) {
-    stopMetro();
+    stopMetro({ cut: true });
     masterSourceNode?.disconnect();
     masterSourceNode = null;
     ws.destroy();
@@ -3218,27 +3473,30 @@ const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateS
   for (const url of alignedAssetUrls) URL.revokeObjectURL(url);
   alignedAssetUrls = [];
   const preparedUrls = [];
-  let waveform, duration;
+  let waveform, duration, beats = [], counts = [];
   const sharedStems = [];
   try {
     const original = await decodePlaybackAsset(audioUrl, preparation.signal);
     preparation.signal.throwIfAborted();
     openingAudioStart = audibleOpeningStart(original, currentData?.beats?.[0], 60 / currentData?.bpm);
-    const beats = getAdjustedBeats();
+    beats = getAdjustedBeats();
+    counts = beatCounts(beats, currentData.downbeats);
     waveform = [original.getChannelData(0)]; duration = original.duration;
     const tracks = [];
     if (hasStemAssets({ stems: stemAssets }) && (!isMobileViewport() || activateStems)) {
-      for (const name of STEM_NAMES) {
-        let track = null;
-        try { track = await decodePlaybackAsset(stemAssets[name], preparation.signal); }
-        catch (error) { preparation.signal.throwIfAborted(); }
+      const decodedStems = await Promise.all(STEM_NAMES.map(async name => {
+        try { return await decodePlaybackAsset(stemAssets[name], preparation.signal); }
+        catch (error) { preparation.signal.throwIfAborted(); return null; }
+      }));
+      STEM_NAMES.forEach((name, index) => {
+        const track = decodedStems[index];
         tracks.push(track);
         sharedStems.push({ name, url: stemAssets[name], unavailable: !track });
-      }
+      });
     }
     await loadClickRenderer(getCtx());
     preparation.signal.throwIfAborted();
-    const blob = await alignedWav(original, beats, { tracks, voicePitch, counts: beatCounts(beats, currentData.downbeats), signal: preparation.signal });
+    const blob = await alignedWav(original, beats, { tracks, counts, signal: preparation.signal });
     audioUrl = URL.createObjectURL(blob); preparedUrls.push(audioUrl);
     preparation.signal.throwIfAborted();
   } catch (error) {
@@ -3284,7 +3542,7 @@ const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateS
 
   masterSourceNode = getCtx().createMediaElementSource(ws.getMediaElement());
   alignedOutputs.set(ws.getMediaElement(), connectAlignedOutput(
-    getCtx(), masterSourceNode, ws.getMediaElement(), sharedStems,
+    getCtx(), masterSourceNode, ws.getMediaElement(), sharedStems, { beats, counts, voicePitch },
   ));
   if (sharedStems.length) initStemPlayers();
   applyMusicVolume(SELECTORS.volMusic.value);
@@ -3296,6 +3554,7 @@ const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateS
     handlingFinish = true;
     try {
       if (loopOn) {
+        advanceSpeedTrainerLap();
         const loopRange = getLoopRange();
         if (loopRange) {
           seekAudio(loopRange.start, { loopTransition: true });
@@ -3314,7 +3573,7 @@ const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateS
       if (await playNextInGroup()) return;
       pauseVideo();
       pauseStems();
-      stopMetro();
+      stopMetro({ cut: true });
       updatePlayButton();
     } finally {
       handlingFinish = false;
@@ -3412,7 +3671,7 @@ const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateS
     if (!waveformDrag || waveformDrag.pointerId !== event.pointerId) return;
     waveformDrag.currentX = event.clientX;
     if (waveformDrag.mode === "resize-start" || waveformDrag.mode === "resize-end") {
-      const edge = getWaveformTimeFromClientX(waveformDrag.currentX);
+      const edge = snapWaveformDragTime(getWaveformTimeFromClientX(waveformDrag.currentX), event);
       const start = Math.min(waveformDrag.anchorTime, edge);
       const end = Math.max(waveformDrag.anchorTime, edge);
       renderCustomLoopRange({
@@ -3425,13 +3684,13 @@ const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateS
     }
     if (waveformDrag.mode === "move") {
       if (Math.abs(waveformDrag.currentX - waveformDrag.startX) >= 4) waveformDrag.moved = true;
-      if (waveformDrag.moved) renderCustomLoopRange(getMovedLoopRange(waveformDrag, waveformDrag.currentX));
+      if (waveformDrag.moved) renderCustomLoopRange(getMovedLoopRange(waveformDrag, waveformDrag.currentX, event));
       return;
     }
     if (Math.abs(waveformDrag.currentX - waveformDrag.startX) >= 12) waveformDrag.moved = true;
     if (!waveformDrag.moved) return;
-    const start = getWaveformTimeFromClientX(Math.min(waveformDrag.startX, waveformDrag.currentX));
-    const end = getWaveformTimeFromClientX(Math.max(waveformDrag.startX, waveformDrag.currentX));
+    const start = snapWaveformDragTime(getWaveformTimeFromClientX(Math.min(waveformDrag.startX, waveformDrag.currentX)), event);
+    const end = snapWaveformDragTime(getWaveformTimeFromClientX(Math.max(waveformDrag.startX, waveformDrag.currentX)), event);
     renderCustomLoopRange({ start, end, kind: "custom" });
   };
   SELECTORS.waveformWrap.onpointerup = event => {
@@ -3446,7 +3705,7 @@ const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateS
     SELECTORS.waveformWrap.classList.remove("resizing-loop");
     SELECTORS.waveformWrap.classList.remove("moving-loop");
     if (drag.mode === "resize-start" || drag.mode === "resize-end") {
-      const edge = getWaveformTimeFromClientX(endX);
+      const edge = snapWaveformDragTime(getWaveformTimeFromClientX(endX), event);
       applyCustomLoopRange(
         Math.min(drag.anchorTime, edge),
         Math.max(drag.anchorTime, edge),
@@ -3459,7 +3718,7 @@ const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateS
         seekAudio(getWaveformTimeFromClientX(event.clientX));
         return;
       }
-      const range = getMovedLoopRange(drag, endX);
+      const range = getMovedLoopRange(drag, endX, event);
       applyCustomLoopRange(range.start, range.end);
       return;
     }
@@ -3468,9 +3727,13 @@ const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateS
       seekAudio(getWaveformTimeFromClientX(event.clientX));
       return;
     }
+    const rawStart = getWaveformTimeFromClientX(Math.min(startX, endX));
+    const rawEnd = getWaveformTimeFromClientX(Math.max(startX, endX));
+    const snappedStart = snapWaveformDragTime(rawStart, event);
+    const snappedEnd = snapWaveformDragTime(rawEnd, event);
     applyCustomLoopRange(
-      getWaveformTimeFromClientX(Math.min(startX, endX)),
-      getWaveformTimeFromClientX(Math.max(startX, endX)),
+      snappedEnd > snappedStart ? snappedStart : rawStart,
+      snappedEnd > snappedStart ? snappedEnd : rawEnd,
     );
   };
   SELECTORS.waveformWrap.onpointercancel = event => {
@@ -3492,18 +3755,9 @@ const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateS
     applyCurrentPlaybackRate();
     const duration = ws.getDuration();
     SELECTORS.timeTot.textContent = fmt(duration);
-    for (const section of currentData.sections) {
-      const color = secColor(section.label);
-      getRegions().addRegion({
-        start: section.start_time,
-        end: Math.min(section.end_time, duration),
-        content: localizeSectionLabel(section.label),
-        color: rgba(color, 0.15),
-        drag: false,
-        resize: false,
-      });
-    }
+    renderWaveformRegions();
     renderFourBarGrid();
+    updateBeatIndicator(ws.getCurrentTime());
     if (SELECTORS.sectionEditor?.open) {
       drawSectionEditorWaveform();
       syncSectionEditorPlaybackAvailability();
@@ -3518,6 +3772,7 @@ const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateS
     if (loopOn && ws.isPlaying() && !SELECTORS.sectionEditor?.open) {
       const loopRange = getLoopRange();
       if (shouldRestartLoop(time, loopRange)) {
+        if (time >= loopRange.end) advanceSpeedTrainerLap();
         seekAudio(loopRange.start, { loopTransition: true });
       }
     }
@@ -3539,14 +3794,14 @@ const initWaveSurfer = async (audioUrl, videoUrl, stemAssets = null, { activateS
     logPlaybackDiagnostic("audio-pause", mediaDiagnosticDetails(audioMedia));
     renderPresentation();
     pauseStems();
-    stopMetro();
+    stopMetro({ cut: true });
     updatePlayButton();
     if (SELECTORS.sectionEditor?.open) updateSectionEditorPlayer();
   });
 
   ws.on("seeking", () => {
     const time = ws.getCurrentTime();
-    stopMetro();
+    stopMetro({ cut: true });
     if (!loopPresentationSeek) {
       presentationClock.reset(performance.now(), time);
       syncVideoToAudio(time, { force: true });
@@ -3604,9 +3859,49 @@ const setupControls = () => {
     saveCfg("metro", metroOn);
     updatePlaybackModeButtons();
     if (metroOn && ws?.isPlaying()) startMetro();
-    else stopMetro();
+    else stopMetro({ cut: !metroOn });
   };
   SELECTORS.btnFsMetro.onclick = SELECTORS.btnMetro.onclick;
+  if (SELECTORS.btnCountIn) {
+    SELECTORS.btnCountIn.onclick = () => {
+      countInOn = !countInOn;
+      saveCfg("countIn", countInOn);
+      if (!countInOn) cancelCountIn();
+      updatePlaybackModeButtons();
+    };
+  }
+  if (SELECTORS.btnSpeedTrainer) {
+    SELECTORS.btnSpeedTrainer.onclick = () => {
+      speedTrainer = { ...speedTrainer, enabled: !speedTrainer.enabled };
+      saveCfg("speedTrainer", speedTrainer);
+      resetSpeedTrainerLap();
+      if (speedTrainer.enabled && !loopOn) {
+        loopOn = true;
+        saveCfg("loop", true);
+        if (autoNextOn) {
+          autoNextOn = false;
+          saveCfg(autoNextKey, false);
+        }
+        updatePlaybackModeButtons();
+        updateSelectionUI();
+      } else {
+        updateSpeedTrainerUI();
+      }
+    };
+  }
+  const updateSpeedTrainerConfig = () => {
+    speedTrainer = normalizeSpeedTrainer({
+      ...speedTrainer,
+      step: Number(SELECTORS.speedTrainerStep?.value),
+      repeats: Number(SELECTORS.speedTrainerRepeats?.value),
+      target: Number(SELECTORS.speedTrainerTarget?.value),
+    });
+    saveCfg("speedTrainer", speedTrainer);
+    resetSpeedTrainerLap();
+  };
+  if (SELECTORS.speedTrainerStep) SELECTORS.speedTrainerStep.onchange = updateSpeedTrainerConfig;
+  if (SELECTORS.speedTrainerRepeats) SELECTORS.speedTrainerRepeats.onchange = updateSpeedTrainerConfig;
+  if (SELECTORS.speedTrainerTarget) SELECTORS.speedTrainerTarget.onchange = updateSpeedTrainerConfig;
   SELECTORS.btnReanalyze.onclick = () => openAnalysisDialog({ reanalyze: true });
   SELECTORS.btnAutoNext.onclick = () => {
     autoNextOn = !autoNextOn;
@@ -3707,55 +4002,11 @@ const setupControls = () => {
   };
 };
 
-const showResult = (data, id, { autoplay = false } = {}) => {
-  pendingPlaybackRestore = null;
-  currentData = data;
-  currentId = id;
-  SELECTORS.btnEditSections.hidden = !hasServer;
-  SELECTORS.btnEditSections.disabled = !data.sections?.length || !data.total_bars;
-  saveCfg(lastStructureSessionKey, id);
-  currentPlaybackGroup = findPlaybackGroupForSession(id);
-  const assets = sessionAssets(data);
-  const isLocalAudio = data.sourceType === "local_audio";
-  selectedIdxs = new Set();
-  customLoopRange = null;
-  playingIdx = -1;
-  audioAvailable = true;
-  audioReady = false;
-  videoAvailable = true;
-  loopOn = cfg().loop ?? false;
-  metroOn = cfg().metro ?? false;
-  autoNextOn = cfg()[autoNextKey] ?? false;
-  playbackRate = clampPlaybackRate(cfg().playbackRate ?? 1);
-
-  SELECTORS.structureWorkspace.hidden = false;
-  if (SELECTORS.emptyWelcome) SELECTORS.emptyWelcome.hidden = true;
-  SELECTORS.playerCard.hidden = false;
-  // The library can finish restoring its song after the user opened Add.
-  // Keep that dialog usable instead of hiding its form during restoration.
-  SELECTORS.inputCard.hidden = !SELECTORS.analysisDialog.open;
-  SELECTORS.topbarSong.hidden = false;
-  SELECTORS.topbarActions.hidden = false;
-  SELECTORS.topbarSong.textContent = data.title || "";
-  SELECTORS.timeCur.textContent = "00:00";
-  SELECTORS.timeTot.textContent = fmt(data.duration || 0);
-  updatePlaybackModeButtons();
-  SELECTORS.loopInfo.textContent = "";
-  SELECTORS.btnNewUrl.hidden = !hasServer;
-  SELECTORS.btnAutoNext.hidden = false;
-  SELECTORS.btnYouTube.hidden = !hasServer || isLocalAudio;
-  SELECTORS.btnScoreExtractor.hidden = !hasServer || isLocalAudio;
-  SELECTORS.btnReanalyze.hidden = !hasServer;
-  SELECTORS.btnClearRange.hidden = true;
-
-  applyPlaybackRate(playbackRate);
-  const playerInitialization = initWaveSurfer(assets.audio, assets.video, assets.stems);
-  renderStemPanel(assets);
-  setupControls();
-
-  const maxBars = Math.max(...data.sections.map(section => section.bar_count));
+const renderSectionsList = data => {
+  const sections = Array.isArray(data?.sections) ? data.sections : [];
+  const maxBars = Math.max(1, ...sections.map(section => Number(section.bar_count || 0)));
   SELECTORS.sections.innerHTML = "";
-  data.sections.forEach((section, index) => {
+  sections.forEach((section, index) => {
     const color = secColor(section.label);
     const row = document.createElement("div");
     row.className = "sec-row";
@@ -3798,8 +4049,76 @@ const showResult = (data, id, { autoplay = false } = {}) => {
     };
     SELECTORS.sections.appendChild(row);
   });
+};
+
+const applyUpdatedSectionsInPlace = updated => {
+  currentData = updated;
+  SELECTORS.btnEditSections.disabled = !updated.sections?.length || !updated.total_bars;
+  const maxIdx = Math.max(0, (updated.sections?.length || 0) - 1);
+  selectedIdxs = new Set([...selectedIdxs].filter(idx => idx >= 0 && idx <= maxIdx));
+  renderSectionsList(updated);
+  renderWaveformRegions();
+  applyBpmDisplay();
+  updateSelectionUI();
+  playingIdx = -1;
+  updatePlayingRow(presentationTime);
+};
+
+const showResult = (data, id, { autoplay = false } = {}) => {
+  cancelCountIn({ restoreGain: false });
+  lastBeatUiKey = "";
+  pendingPlaybackRestore = null;
+  currentData = data;
+  currentId = id;
+  SELECTORS.btnEditSections.hidden = !hasServer;
+  SELECTORS.btnEditSections.disabled = !data.sections?.length || !data.total_bars;
+  saveCfg(lastStructureSessionKey, id);
+  currentPlaybackGroup = findPlaybackGroupForSession(id);
+  const assets = sessionAssets(data);
+  const isLocalAudio = data.sourceType === "local_audio";
+  selectedIdxs = new Set();
+  customLoopRange = null;
+  playingIdx = -1;
+  audioAvailable = true;
+  audioReady = false;
+  videoAvailable = true;
+  loopOn = cfg().loop ?? false;
+  metroOn = cfg().metro ?? false;
+  countInOn = cfg().countIn ?? false;
+  speedTrainer = normalizeSpeedTrainer(cfg().speedTrainer);
+  speedTrainerLap = 0;
+  autoNextOn = cfg()[autoNextKey] ?? false;
+  playbackRate = clampPlaybackRate(cfg().playbackRate ?? 1);
+
+  SELECTORS.structureWorkspace.hidden = false;
+  if (SELECTORS.emptyWelcome) SELECTORS.emptyWelcome.hidden = true;
+  SELECTORS.playerCard.hidden = false;
+  // The library can finish restoring its song after the user opened Add.
+  // Keep that dialog usable instead of hiding its form during restoration.
+  SELECTORS.inputCard.hidden = !SELECTORS.analysisDialog.open;
+  SELECTORS.topbarSong.hidden = false;
+  SELECTORS.topbarActions.hidden = false;
+  SELECTORS.topbarSong.textContent = data.title || "";
+  SELECTORS.timeCur.textContent = "00:00";
+  SELECTORS.timeTot.textContent = fmt(data.duration || 0);
+  updatePlaybackModeButtons();
+  SELECTORS.loopInfo.textContent = "";
+  SELECTORS.btnNewUrl.hidden = !hasServer;
+  SELECTORS.btnAutoNext.hidden = false;
+  SELECTORS.btnYouTube.hidden = !hasServer || isLocalAudio;
+  SELECTORS.btnScoreExtractor.hidden = !hasServer || isLocalAudio;
+  SELECTORS.btnReanalyze.hidden = !hasServer;
+  SELECTORS.btnClearRange.hidden = true;
+
+  applyPlaybackRate(playbackRate);
+  const playerInitialization = initWaveSurfer(assets.audio, assets.video, assets.stems);
+  renderStemPanel(assets);
+  setupControls();
+  renderSectionsList(data);
+  renderTimingNotice(data);
 
   applyBpmDisplay();
+  updateBeatIndicator(0);
 
   document.querySelectorAll(".si").forEach(element => {
     element.classList.toggle("active", element.dataset.id === id);
@@ -4107,9 +4426,16 @@ const openSectionEditor = () => {
 const applySectionDraftAction = (index, action) => {
   stopSectionEditorPreview();
   syncSectionEditorSelectionFromFields();
-  sectionEditorDraft = mutateSectionDraft(sectionEditorDraft, index, action);
-  if (action === "split") sectionEditorSelectedIndex = Math.min(index + 1, sectionEditorDraft.length - 1);
-  else sectionEditorSelectedIndex = Math.min(index, sectionEditorDraft.length - 1);
+  if (action === "split") {
+    const times = sectionBoundaryTimes(currentData);
+    const currentTime = sectionEditorScrubState?.time ?? ws?.getCurrentTime?.() ?? presentationTime;
+    const splitBar = nearestSectionBoundary(times, currentTime) + 1;
+    sectionEditorDraft = splitSectionAtBar(sectionEditorDraft, index, splitBar);
+    sectionEditorSelectedIndex = Math.min(index + 1, sectionEditorDraft.length - 1);
+  } else {
+    sectionEditorDraft = mutateSectionDraft(sectionEditorDraft, index, action);
+    sectionEditorSelectedIndex = Math.min(index, sectionEditorDraft.length - 1);
+  }
   renderSectionEditor();
 };
 
@@ -4126,7 +4452,7 @@ const saveSectionEditor = async () => {
     const updated = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(updated.detail || "セクションを保存できませんでした");
     SELECTORS.sectionEditor.close();
-    showResult(updated, currentId);
+    applyUpdatedSectionsInPlace(updated);
   } catch (error) {
     SELECTORS.sectionEditorError.textContent = error.message;
   } finally {
@@ -4142,7 +4468,7 @@ const restoreAutomaticSections = async () => {
     const updated = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(updated.detail || "自動解析結果へ戻せませんでした");
     SELECTORS.sectionEditor.close();
-    showResult(updated, currentId);
+    applyUpdatedSectionsInPlace(updated);
   } catch (error) {
     SELECTORS.sectionEditorError.textContent = error.message;
   }
@@ -4979,13 +5305,14 @@ document.addEventListener("keydown", event => {
       return;
     }
   }
-  if (event.defaultPrevented || !acceptsPlaybackShortcuts(event.target, {
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || !acceptsPlaybackShortcuts(event.target, {
     dialogOpen: !!document.querySelector('dialog[open]'),
   })) return;
   if (event.code === "Space") {
     event.preventDefault();
     if (currentFeature !== "structure") return;
     togglePlayback();
+    return;
   }
   if (event.shiftKey && (event.key === ">" || event.code === "Period")) {
     event.preventDefault();
@@ -4997,12 +5324,72 @@ document.addEventListener("keydown", event => {
     nudgePlaybackRate(-PLAYBACK_RATE_STEP);
     return;
   }
+  if (currentFeature !== "structure") return;
   if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-    if (currentFeature !== "structure" || !ws) return;
+    if (!ws) return;
     event.preventDefault();
     // Keep the seek's wall-clock distance proportional to playback speed.
     const seekSeconds = 5 * playbackRate;
     seekAudio(ws.getCurrentTime() + (event.key === "ArrowRight" ? seekSeconds : -seekSeconds));
+    return;
+  }
+  if (!event.shiftKey && event.code === "KeyL") {
+    event.preventDefault();
+    SELECTORS.btnLoop?.click();
+    return;
+  }
+  if (!event.shiftKey && event.code === "KeyC") {
+    event.preventDefault();
+    SELECTORS.btnMetro?.click();
+    return;
+  }
+  if (!event.shiftKey && event.code === "KeyK") {
+    event.preventDefault();
+    SELECTORS.btnCountIn?.click();
+    return;
+  }
+  if (!event.shiftKey && (event.code === "Digit0" || event.code === "KeyR")) {
+    if (!canPlayAudio()) return;
+    event.preventDefault();
+    const range = loopOn ? getLoopRange() : null;
+    playFromTime(range ? range.start : 0, { countIn: countInOn });
+    return;
+  }
+  if (!event.shiftKey && (event.code === "BracketLeft" || event.code === "BracketRight")) {
+    const sections = currentData?.sections || [];
+    if (!sections.length || !canPlayAudio()) return;
+    event.preventDefault();
+    const nowTime = ws.getCurrentTime();
+    const curIdx = playingIdx >= 0
+      ? playingIdx
+      : sections.findIndex(sec => nowTime >= sec.start_time && nowTime < sec.end_time);
+    const step = event.code === "BracketRight" ? 1 : -1;
+    const baseIdx = curIdx >= 0 ? curIdx : (step > 0 ? -1 : sections.length);
+    const targetIdx = Math.max(0, Math.min(sections.length - 1, baseIdx + step));
+    const target = sections[targetIdx];
+    if (target) {
+      if (loopOn) applySectionLoopRange([targetIdx]);
+      seekAudio(target.start_time, { respectLoopRange: false });
+    }
+    return;
+  }
+  if (["Digit1", "Digit2", "Digit3", "Digit4"].includes(event.code)) {
+    if (!hasStemAssets({ stems: currentStemAssets })) return;
+    const stem = STEM_NAMES[Number(event.code.slice(-1)) - 1];
+    if (!stem) return;
+    event.preventDefault();
+    if (event.shiftKey) setStemMixMode(stem, "solo");
+    else SELECTORS.stemControls[stem]?.enabled?.click();
+    return;
+  }
+  if (!event.shiftKey && event.code === "KeyF") {
+    event.preventDefault();
+    toggleVideoFullscreen();
+    return;
+  }
+  if (!event.shiftKey && (event.code === "Equal" || event.code === "Backspace")) {
+    event.preventDefault();
+    applyPlaybackRate(DEFAULT_PLAYBACK_RATE);
   }
 });
 document.addEventListener("click", hideContextMenu);
