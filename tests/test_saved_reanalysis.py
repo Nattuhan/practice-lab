@@ -49,12 +49,12 @@ class SavedReanalysisTests(unittest.TestCase):
                     mock.assert_not_called()
                 backup, = (result.parent / ".backups").glob("sample-before-reanalysis-*.json")
                 self.assertEqual(json.loads(backup.read_text()), old)
+                # Phase conflicts are saved as non-blocking diagnostic warnings so the song stays playable.
+                analyzer.return_value = {**fresh, 'beatPhaseConflicts': [{'start': 2, 'end': 6}]}
+                with_warning = services.reanalyze_saved_audio('sample')
+                self.assertEqual(with_warning['beatPhaseConflicts'], [{'start': 2, 'end': 6}])
                 # A failed analysis must leave the prior successful result available.
                 before = result.read_bytes()
-                analyzer.return_value = {**fresh, 'beatPhaseConflicts': [{'start': 2, 'end': 6}]}
-                with self.assertRaisesRegex(ValueError, '拍と裏拍'):
-                    services.reanalyze_saved_audio('sample')
-                self.assertEqual(result.read_bytes(), before)
                 analyzer.return_value = {**fresh, 'beats': []}
                 with self.assertRaisesRegex(ValueError, '有効な拍列'):
                     services.reanalyze_saved_audio('sample')

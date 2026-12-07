@@ -503,6 +503,11 @@ def convert_wav_to_mp3(source: Path, destination: Path) -> None:
         f"offset={measured['target_offset']}:"
         "linear=true:print_format=summary"
     )
+    codec_args = (
+        ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+        if destination.suffix.lower() == ".m4a"
+        else ["-c:a", "libmp3lame", "-b:a", "128k"]
+    )
     run_process(
         [
             "ffmpeg",
@@ -510,10 +515,7 @@ def convert_wav_to_mp3(source: Path, destination: Path) -> None:
             str(source),
             "-af",
             normalize_filter,
-            "-c:a",
-            "libmp3lame",
-            "-b:a",
-            "128k",
+            *codec_args,
             str(destination),
             "-y",
         ],
@@ -548,6 +550,11 @@ def convert_audio_to_wav(source: Path, destination: Path) -> None:
 
 def convert_stem_wav_to_mp3(source: Path, destination: Path, *, gain_db: float = 0.0) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
+    codec_args = (
+        ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+        if destination.suffix.lower() == ".m4a"
+        else ["-c:a", "libmp3lame", "-b:a", "192k"]
+    )
     run_process(
         [
             "ffmpeg",
@@ -555,10 +562,7 @@ def convert_stem_wav_to_mp3(source: Path, destination: Path, *, gain_db: float =
             str(source),
             "-af",
             f"volume={gain_db:.6f}dB",
-            "-c:a",
-            "libmp3lame",
-            "-b:a",
-            "192k",
+            *codec_args,
             str(destination),
             "-y",
         ],
@@ -614,7 +618,10 @@ def export_stem_mix(
     stem_dir = (PUBLIC_STEMS_DIR / video_id).resolve()
     if PUBLIC_STEMS_DIR.resolve() not in stem_dir.parents:
         raise ValueError("Invalid video id")
-    inputs = [(stem, volume, stem_dir / f"{stem}.mp3") for stem, volume in active_stems]
+    inputs = [
+        (stem, volume, (stem_dir / f"{stem}.m4a") if (stem_dir / f"{stem}.m4a").is_file() else (stem_dir / f"{stem}.mp3"))
+        for stem, volume in active_stems
+    ]
     missing = [path.name for _, _, path in inputs if not path.is_file()]
     if missing:
         raise FileNotFoundError(f"Missing stem files: {', '.join(missing)}")
@@ -898,11 +905,27 @@ def validate_tempo_mode(tempo_mode: str) -> str:
     return tempo_mode
 
 
-def run_analyzer(audio_path: Path, video_id: str, job_id: str | None = None, *, tempo_mode: str = "constant") -> dict:
+def analysis_cache_dir(video_id: str) -> Path:
+    return DATA_WORK_DIR / "analysis-cache" / video_id
+
+
+def analysis_demix_stems_dir(video_id: str) -> Path:
+    return DATA_WORK_DIR / video_id / "demix-stems"
+
+
+def run_analyzer(
+    audio_path: Path,
+    video_id: str,
+    job_id: str | None = None,
+    *,
+    tempo_mode: str = "constant",
+    save_stems_dir: Path | None = None,
+) -> dict:
     validate_tempo_mode(tempo_mode)
     job_id = job_id or video_id
     work_dir = DATA_WORK_DIR / video_id
     work_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = analysis_cache_dir(video_id)
     runtime_config = get_analyzer_runtime_config()
     backend = resolve_backend(wsl_python=WSL_PYTHON)
     native_executable = (
@@ -920,6 +943,8 @@ def run_analyzer(audio_path: Path, video_id: str, job_id: str | None = None, *, 
         wsl_python=WSL_PYTHON,
         native_executable=native_executable,
         tempo_mode=tempo_mode,
+        cache_dir=cache_dir,
+        save_stems_dir=save_stems_dir,
     )
     process = start_process(
         command,
@@ -1217,11 +1242,10 @@ def validate_saved_analysis(video_id: str) -> None:
 def _finalize_analyzer_timing(analysis: dict, requested_mode: str) -> dict:
     # The effective mode belongs to the analyzer. A constant request can
     # produce variable timestamps, which must never be normalized as constant.
+    # Keep beatPhaseConflicts as non-blocking diagnostic metadata so users can
+    # still practice the song and inspect uncertain spans in the UI.
     result = {"tempoMode": requested_mode, **analysis}
     result.pop("device", None)
-    if conflicts := result.get("beatPhaseConflicts"):
-        conflict = conflicts[0]
-        raise ValueError(f"{conflict['start']:.2f}〜{conflict['end']:.2f}秒で拍と裏拍の判定が競合しているため、解析結果を確定できませんでした")
     return normalize_tempo_grid(result)
 
 
@@ -1302,13 +1326,16 @@ def analyze_url(
     result_file = DATA_RESULTS_DIR / f"{video_id}.json"
     audio_file = DATA_AUDIO_DIR / f"{video_id}.wav"
     video_file = DATA_VIDEO_DIR / f"{video_id}.mp4"
-    public_audio_file = PUBLIC_AUDIO_DIR / f"{video_id}.mp3"
+    public_audio_m4a = PUBLIC_AUDIO_DIR / f"{video_id}.m4a"
+    public_audio_mp3 = PUBLIC_AUDIO_DIR / f"{video_id}.mp3"
+    public_audio_file = public_audio_m4a
     public_video_file = PUBLIC_VIDEO_DIR / f"{video_id}.mp4"
     # Cache one full-quality source per YouTube video. Session-specific clips
     # are derived below, locally, so range selection never controls stream quality.
     source_audio_file, source_video_file = source_media_cache_paths(source_video_id, DATA_WORK_DIR)
 
-    if not force and result_file.exists() and audio_file.exists() and public_audio_file.exists() and public_video_file.exists():
+    has_public_audio = public_audio_m4a.exists() or public_audio_mp3.exists()
+    if not force and result_file.exists() and audio_file.exists() and has_public_audio and public_video_file.exists():
         data = attach_session_assets(json.loads(result_file.read_text(encoding="utf-8")))
         # An old unconstrained analysis cannot satisfy a constant-tempo request.
         # Reuse media, but recompute when the user's tempo assumption changes.
@@ -1323,12 +1350,16 @@ def analyze_url(
             result_file,
             audio_file,
             video_file,
-            public_audio_file,
+            public_audio_m4a,
+            public_audio_mp3,
             public_video_file,
             source_audio_file,
             source_video_file,
         ):
             path.unlink(missing_ok=True)
+        cache_path = analysis_cache_dir(video_id)
+        if cache_path.exists():
+            shutil.rmtree(cache_path)
 
     set_job_status(job_id, "downloading", "Fetching metadata")
     title, thumbnail_url = get_video_metadata(url, source_video_id)
@@ -1363,7 +1394,7 @@ def analyze_url(
         set_job_status(job_id, "downloading", "Trimming playback video locally")
         trim_video_range(source_video_file, video_file, start_sec, end_sec)
 
-    if not public_audio_file.exists() or force:
+    if not has_public_audio or force:
         raise_if_job_canceled(job_id)
         set_job_status(job_id, "downloading", "Preparing playback mp3")
         convert_wav_to_mp3(audio_file, public_audio_file)
@@ -1374,9 +1405,14 @@ def analyze_url(
         publish_video(video_file, public_video_file)
 
     raise_if_job_canceled(job_id)
+    demix_stems_dir = analysis_demix_stems_dir(video_id)
     analysis = _finalize_analyzer_timing(
-        run_analyzer(audio_file, video_id, job_id=job_id, tempo_mode=tempo_mode), tempo_mode)
+        run_analyzer(audio_file, video_id, job_id=job_id, tempo_mode=tempo_mode, save_stems_dir=demix_stems_dir),
+        tempo_mode,
+    )
     raise_if_job_canceled(job_id)
+    if all((demix_stems_dir / f"{stem}.wav").is_file() for stem in STEM_NAMES):
+        publish_stems_from_wav_dir(video_id, demix_stems_dir, job_id=job_id)
     set_job_status(job_id, "saving", "Saving results")
     if start_sec is not None or end_sec is not None:
         start_label = format_seconds(start_sec or 0)
@@ -1413,7 +1449,7 @@ def analyze_local_audio(
     job_id = job_id or session_id
     result_file = DATA_RESULTS_DIR / f"{session_id}.json"
     audio_file = DATA_AUDIO_DIR / f"{session_id}.wav"
-    public_audio_file = PUBLIC_AUDIO_DIR / f"{session_id}.mp3"
+    public_audio_file = PUBLIC_AUDIO_DIR / f"{session_id}.m4a"
     try:
         raise_if_job_canceled(job_id)
         set_job_status(job_id, "downloading", "Preparing uploaded audio")
@@ -1422,9 +1458,14 @@ def analyze_local_audio(
         set_job_status(job_id, "downloading", "Preparing playback mp3")
         convert_wav_to_mp3(audio_file, public_audio_file)
         raise_if_job_canceled(job_id)
+        demix_stems_dir = analysis_demix_stems_dir(session_id)
         analysis = _finalize_analyzer_timing(
-            run_analyzer(audio_file, session_id, job_id=job_id, tempo_mode=tempo_mode), tempo_mode)
+            run_analyzer(audio_file, session_id, job_id=job_id, tempo_mode=tempo_mode, save_stems_dir=demix_stems_dir),
+            tempo_mode,
+        )
         raise_if_job_canceled(job_id)
+        if all((demix_stems_dir / f"{stem}.wav").is_file() for stem in STEM_NAMES):
+            publish_stems_from_wav_dir(session_id, demix_stems_dir, job_id=job_id)
         set_job_status(job_id, "saving", "Saving results")
         data = attach_session_assets(
             {
@@ -1449,19 +1490,8 @@ def analyze_local_audio(
         source_path.unlink(missing_ok=True)
 
 
-def create_stems(video_id: str, job_id: str | None = None) -> dict:
+def publish_stems_from_wav_dir(video_id: str, stem_wav_dir: Path, *, job_id: str | None = None) -> None:
     job_id = job_id or f"{video_id}:stems"
-    result_file = DATA_RESULTS_DIR / f"{video_id}.json"
-    audio_file = DATA_AUDIO_DIR / f"{video_id}.wav"
-    if not result_file.exists():
-        raise ValueError("解析データが見つかりません")
-    if not audio_file.exists():
-        raise ValueError("元音声が見つかりません。再解析してください")
-
-    raise_if_job_canceled(job_id)
-    set_job_status(job_id, "queued", "Queued stem separation")
-    stem_wav_dir = run_stem_splitter(audio_file, video_id, job_id=job_id)
-    raise_if_job_canceled(job_id)
     set_job_status(job_id, "stems", "Matching playback loudness")
     gain_db = measure_stem_gain([stem_wav_dir / f"{stem}.wav" for stem in STEM_NAMES])
     raise_if_job_canceled(job_id)
@@ -1476,7 +1506,7 @@ def create_stems(video_id: str, job_id: str | None = None) -> dict:
         for stem in STEM_NAMES:
             raise_if_job_canceled(job_id)
             set_job_status(job_id, "stems", f"Encoding {stem}")
-            destination = stage / f"{stem}.mp3"
+            destination = stage / f"{stem}.m4a"
             convert_stem_wav_to_mp3(stem_wav_dir / f"{stem}.wav", destination, gain_db=gain_db)
             if not destination.is_file() or destination.stat().st_size == 0:
                 raise RuntimeError(f"パート音源の変換に失敗しました: {stem}")
@@ -1489,6 +1519,28 @@ def create_stems(video_id: str, job_id: str | None = None) -> dict:
             if backup.exists():
                 backup.rename(public_stem_dir)
             raise
+    # Remove bulky intermediate WAV stems (~160MB per song) once M4A stems are safely published.
+    if stem_wav_dir.exists():
+        shutil.rmtree(stem_wav_dir, ignore_errors=True)
+    data_stem_root = DATA_STEMS_DIR / video_id
+    if data_stem_root.exists():
+        shutil.rmtree(data_stem_root, ignore_errors=True)
+
+
+def create_stems(video_id: str, job_id: str | None = None) -> dict:
+    job_id = job_id or f"{video_id}:stems"
+    result_file = DATA_RESULTS_DIR / f"{video_id}.json"
+    audio_file = DATA_AUDIO_DIR / f"{video_id}.wav"
+    if not result_file.exists():
+        raise ValueError("解析データが見つかりません")
+    if not audio_file.exists():
+        raise ValueError("元音声が見つかりません。再解析してください")
+
+    raise_if_job_canceled(job_id)
+    set_job_status(job_id, "queued", "Queued stem separation")
+    stem_wav_dir = run_stem_splitter(audio_file, video_id, job_id=job_id)
+    raise_if_job_canceled(job_id)
+    publish_stems_from_wav_dir(video_id, stem_wav_dir, job_id=job_id)
 
     data = attach_session_assets(json.loads(result_file.read_text(encoding="utf-8")))
     save_json(result_file, data)
@@ -1657,12 +1709,13 @@ def delete_results(video_ids: list[str]) -> list[str]:
                 DATA_AUDIO_DIR / f"{video_id}.mp3",
                 DATA_VIDEO_DIR / f"{video_id}.mp4",
                 PUBLIC_RESULTS_DIR / f"{video_id}.json",
+                PUBLIC_AUDIO_DIR / f"{video_id}.m4a",
                 PUBLIC_AUDIO_DIR / f"{video_id}.mp3",
                 PUBLIC_VIDEO_DIR / f"{video_id}.mp4",
             )
             for path in files:
                 path.unlink(missing_ok=True)
-            for directory in (DATA_STEMS_DIR / video_id, PUBLIC_STEMS_DIR / video_id):
+            for directory in (DATA_STEMS_DIR / video_id, PUBLIC_STEMS_DIR / video_id, analysis_cache_dir(video_id)):
                 if directory.exists():
                     shutil.rmtree(directory)
             cleanup_analysis_workdir(video_id)

@@ -15,6 +15,14 @@ function analysisEnvironment(value, platform = process.platform) {
       stemDevice: "cuda",
     };
   }
+  if (platform === "darwin") {
+    return {
+      mode: "cpu",
+      analyzerExecutor: "native",
+      analyzerDevice: "auto",
+      stemDevice: "auto",
+    };
+  }
   return {
     mode: "cpu",
     analyzerExecutor: "native",

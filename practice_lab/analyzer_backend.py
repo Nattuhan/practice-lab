@@ -67,21 +67,32 @@ def analyzer_command(
     wsl_python: Path,
     native_executable: Path | None = None,
     tempo_mode: str = "constant",
+    cache_dir: Path | None = None,
+    save_stems_dir: Path | None = None,
 ) -> tuple[list[str], Path | None]:
     if tempo_mode not in {"constant", "variable"}:
         raise ValueError("テンポの解析方法が不正です")
     if backend.executor == "native":
-        return (
-            [str(native_executable or sys.executable), str(script), str(audio_path),
-             "--device", backend.device, "--tempo-mode", tempo_mode],
-            work_dir,
-        )
+        cmd = [
+            str(native_executable or sys.executable), str(script), str(audio_path),
+            "--device", backend.device, "--tempo-mode", tempo_mode,
+        ]
+        if cache_dir is not None:
+            cmd.extend(["--cache-dir", str(cache_dir)])
+        if save_stems_dir is not None:
+            cmd.extend(["--save-stems-dir", str(save_stems_dir)])
+        return (cmd, work_dir)
+    extra = ""
+    if cache_dir is not None:
+        extra += f" --cache-dir {shlex.quote(to_wsl_path(cache_dir))}"
+    if save_stems_dir is not None:
+        extra += f" --save-stems-dir {shlex.quote(to_wsl_path(save_stems_dir))}"
     shell_command = (
         f"export PYTHONPATH={shlex.quote(to_wsl_path(script.parent.parent))}:$PYTHONPATH && "
         f"cd {shlex.quote(to_wsl_path(work_dir))} && "
         f"{shlex.quote(to_wsl_path(wsl_python))} {shlex.quote(to_wsl_path(script))} "
         f"{shlex.quote(to_wsl_path(audio_path))} --device {shlex.quote(backend.device)} "
-        f"--tempo-mode {shlex.quote(tempo_mode)}"
+        f"--tempo-mode {shlex.quote(tempo_mode)}{extra}"
     )
     return (["wsl.exe", "bash", "-lc", shell_command], None)
 

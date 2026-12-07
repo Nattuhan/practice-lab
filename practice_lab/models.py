@@ -157,6 +157,7 @@ class AnalyzeResponse(BaseModel):
     tempoMode: Literal["constant", "variable"] | None = None
     requestedTempoMode: Literal["constant", "variable"] | None = None
     tempoFallback: dict | None = None
+    beatPhaseConflicts: list[dict] | None = None
     total_bars: int
     duration: float
     sections: list[SectionEntry]

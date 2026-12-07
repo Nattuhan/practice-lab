@@ -5,6 +5,7 @@ import contextlib
 import json
 import os
 import random
+import shutil
 import sys
 import tempfile
 import warnings
@@ -83,11 +84,64 @@ def fmt(seconds: float) -> str:
     return f"{int(seconds // 60):02d}:{int(seconds % 60):02d}"
 
 
+def _audio_signature(audio_path: Path) -> dict:
+    stat = audio_path.stat()
+    return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def _load_cached_inference(cache_dir: Path | None, audio_path: Path):
+    if cache_dir is None:
+        return None
+    meta_file = cache_dir / "raw_analysis.json"
+    act_file = cache_dir / "activations.npz"
+    if not meta_file.is_file():
+        return None
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        if meta.get("audioSignature") != _audio_signature(audio_path):
+            return None
+        activations = None
+        if act_file.is_file():
+            with np.load(act_file) as loaded:
+                activations = {key: loaded[key] for key in loaded.files}
+        return meta, activations
+    except Exception:
+        return None
+
+
+def _save_cached_inference(cache_dir: Path | None, audio_path: Path, meta: dict, activations: dict | None) -> None:
+    if cache_dir is None:
+        return
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        payload = {**meta, "audioSignature": _audio_signature(audio_path)}
+        (cache_dir / "raw_analysis.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        if activations:
+            arrays = {key: np.asarray(value) for key, value in activations.items() if value is not None}
+            if arrays:
+                np.savez_compressed(cache_dir / "activations.npz", **arrays)
+    except Exception as exc:
+        print(f"[WARN] Failed to save analysis cache: {exc}", file=sys.stderr, flush=True)
+
+
+def _export_demix_stems(demix_dir: Path, destination: Path | None) -> None:
+    if destination is None or not demix_dir.is_dir():
+        return
+    stem_names = ("vocals", "drums", "bass", "other")
+    if not all((demix_dir / f"{stem}.wav").is_file() for stem in stem_names):
+        return
+    destination.mkdir(parents=True, exist_ok=True)
+    for stem in stem_names:
+        shutil.move(str(demix_dir / f"{stem}.wav"), str(destination / f"{stem}.wav"))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="PracticeLab music structure analyzer")
     parser.add_argument("audio_path")
     parser.add_argument("--device", choices=("auto", "cuda", "mps", "cpu"), default="auto")
     parser.add_argument("--tempo-mode", choices=("constant", "variable"), default="constant")
+    parser.add_argument("--cache-dir", default=None)
+    parser.add_argument("--save-stems-dir", default=None)
     args = parser.parse_args(argv)
     with tempfile.TemporaryDirectory(prefix="practice-lab-analyze-") as work:
         return analyze_file(args, Path(work))
@@ -95,36 +149,78 @@ def main(argv: list[str] | None = None) -> int:
 
 def analyze_file(args, work: Path) -> int:
     mp3_path = Path(args.audio_path).resolve()
-    device = select_torch_device(args.device, torch)
+    cache_dir = Path(args.cache_dir).resolve() if getattr(args, "cache_dir", None) else None
+    save_stems_dir = Path(args.save_stems_dir).resolve() if getattr(args, "save_stems_dir", None) else None
+    cached = _load_cached_inference(cache_dir, mp3_path)
 
-    def analyze(selected_device: str):
-        print(f"[INFO] Starting all-in-one-fix analysis on {selected_device}.", file=sys.stderr, flush=True)
-        # HTDemucs uses Python's RNG to shift the mix before separation.
-        # Keep the model input reproducible, including after a device fallback.
-        random.seed(0)
-        # This entry analyzes exactly one track. A spectrogram worker pool
-        # cannot parallelize that input, and each frozen macOS worker imports
-        # plotting/font discovery before doing useful work. Keep preparation
-        # in this process; the model's inference and outputs are unchanged.
-        return allin1fix.analyze(str(mp3_path), device=selected_device,
-                                include_activations=True,
-                                demix_dir=work / "demix", spec_dir=work / "spec",
-                                keep_byproducts=True,
-                                multiprocess=False)
+    demix_stem_dir = work / "demix" / "htdemucs" / mp3_path.stem
+    if cached is not None:
+        meta, activations = cached
+        print("[INFO] Reusing cached all-in-one-fix activations.", file=sys.stderr, flush=True)
+        device = str(meta.get("device") or "cache")
+        bpm = float(meta.get("bpm") or 0.0)
+        beats = list(meta.get("beats") or [])
+        downbeats = list(meta.get("downbeats") or [])
+        raw_segments = list(meta.get("segments") or [])
+        fps = float(meta.get("fps") or 100)
+    else:
+        device = select_torch_device(args.device, torch)
 
-    with contextlib.redirect_stdout(sys.stderr):
-        try:
-            result = analyze(device)
-        except RuntimeError as exc:
-            if args.device != "auto" or device != "mps" or not is_acceleration_compatibility_error(exc):
-                raise
-            print(f"[INFO] MPS backend is unavailable for this model; retrying on CPU: {exc}", file=sys.stderr, flush=True)
-            device = "cpu"
-            result = analyze(device)
-        print(f"[INFO] Finished all-in-one-fix analysis on {device}.", file=sys.stderr, flush=True)
+        def analyze(selected_device: str):
+            print(f"[INFO] Starting all-in-one-fix analysis on {selected_device}.", file=sys.stderr, flush=True)
+            # HTDemucs uses Python's RNG to shift the mix before separation.
+            # Keep the model input reproducible, including after a device fallback.
+            random.seed(0)
+            # This entry analyzes exactly one track. A spectrogram worker pool
+            # cannot parallelize that input, and each frozen macOS worker imports
+            # plotting/font discovery before doing useful work. Keep preparation
+            # in this process; the model's inference and outputs are unchanged.
+            return allin1fix.analyze(str(mp3_path), device=selected_device,
+                                    include_activations=True,
+                                    demix_dir=work / "demix", spec_dir=work / "spec",
+                                    keep_byproducts=True,
+                                    multiprocess=False)
 
-    beats = sorted(round(float(beat), 3) for beat in (result.beats or []))
-    downbeats = sorted(round(float(downbeat), 3) for downbeat in (result.downbeats or []))
+        with contextlib.redirect_stdout(sys.stderr):
+            try:
+                result = analyze(device)
+            except RuntimeError as exc:
+                if args.device != "auto" or device != "mps" or not is_acceleration_compatibility_error(exc):
+                    raise
+                print(f"[INFO] MPS backend is unavailable for this model; retrying on CPU: {exc}", file=sys.stderr, flush=True)
+                device = "cpu"
+                result = analyze(device)
+            print(f"[INFO] Finished all-in-one-fix analysis on {device}.", file=sys.stderr, flush=True)
+
+        bpm = round(float(result.bpm), 1) if result.bpm is not None else 0.0
+        beats = sorted(round(float(beat), 3) for beat in (result.beats or []))
+        downbeats = sorted(round(float(downbeat), 3) for downbeat in (result.downbeats or []))
+        raw_segments = [
+            {
+                "label": str(segment.label),
+                "start": float(segment.start),
+                "end": float(getattr(segment, "end", 0.0) or 0.0),
+            }
+            for segment in (result.segments or [])
+        ]
+        activations = getattr(result, "activations", None)
+        fps = 100
+        if activations is not None:
+            from allin1fix.config import Config
+            fps = Config().fps
+        _save_cached_inference(
+            cache_dir,
+            mp3_path,
+            {
+                "device": device,
+                "bpm": bpm,
+                "beats": beats,
+                "downbeats": downbeats,
+                "segments": raw_segments,
+                "fps": fps,
+            },
+            activations,
+        )
 
     def time_to_bar(value: float) -> int:
         for index, downbeat in enumerate(downbeats):
@@ -133,26 +229,24 @@ def analyze_file(args, work: Path) -> int:
         return len(downbeats)
 
     sections = []
-    segments = result.segments or []
-    duration = float(result.path and (beats[-1] if beats else 0.0))
-    if segments:
-        last_end = float(getattr(segments[-1], "end", 0.0) or 0.0)
-        duration = max(duration, last_end)
+    duration = float(beats[-1] if beats else 0.0)
+    if raw_segments:
+        duration = max(duration, float(raw_segments[-1].get("end") or 0.0))
     if downbeats:
         duration = max(duration, downbeats[-1])
 
-    for index, segment in enumerate(segments):
-        start = float(segment.start)
-        if index + 1 < len(segments):
-            end_time = float(segments[index + 1].start)
+    for index, segment in enumerate(raw_segments):
+        start = float(segment["start"])
+        if index + 1 < len(raw_segments):
+            end_time = float(raw_segments[index + 1]["start"])
         else:
-            end_time = float(getattr(segment, "end", duration) or duration)
+            end_time = float(segment.get("end") or duration)
             duration = max(duration, end_time)
         start_bar = time_to_bar(start)
         end_bar = max(start_bar, time_to_bar(end_time) - 1)
         sections.append(
             {
-                "label": segment.label,
+                "label": segment["label"],
                 "start_bar": start_bar,
                 "end_bar": end_bar,
                 "bar_count": end_bar - start_bar + 1,
@@ -167,7 +261,7 @@ def analyze_file(args, work: Path) -> int:
     data = {
         "tempoMode": args.tempo_mode,
         "device": device,
-        "bpm": round(float(result.bpm), 1) if result.bpm is not None else 0.0,
+        "bpm": bpm,
         "total_bars": len(downbeats),
         "duration": round(duration, 2),
         "sections": sections,
@@ -176,17 +270,13 @@ def analyze_file(args, work: Path) -> int:
     }
     if jpop_changes:
         data["jpopLabeling"] = {"version": 1, "changes": jpop_changes}
-    activations = getattr(result, "activations", None)
-    fps = 100
-    if activations is not None:
-        from allin1fix.config import Config
-        fps = Config().fps
     data = resolve_analysis_tempo(data, mp3_path, activations, fps)
-    data = resolve_subdivision_phase(data, work / "demix" / "htdemucs" / mp3_path.stem)
+    data = resolve_subdivision_phase(data, demix_stem_dir)
     data = merge_clipped_duplicate_section(data)
     phase_conflicts = find_beat_phase_conflicts(data, mp3_path, activations, fps)
     if phase_conflicts:
         data["beatPhaseConflicts"] = phase_conflicts
+    _export_demix_stems(demix_stem_dir, save_stems_dir)
     print(json.dumps(data, ensure_ascii=False))
     return 0
 

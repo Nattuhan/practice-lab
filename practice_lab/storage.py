@@ -15,16 +15,32 @@ from .config import (
 STEM_NAMES = ("vocals", "drums", "bass", "other")
 
 
+def resolve_public_audio_path(video_id: str) -> Path:
+    m4a = PUBLIC_AUDIO_DIR / f"{video_id}.m4a"
+    if m4a.is_file():
+        return m4a
+    return PUBLIC_AUDIO_DIR / f"{video_id}.mp3"
+
+
+def resolve_public_stem_ext(video_id: str) -> str | None:
+    stem_dir = PUBLIC_STEMS_DIR / video_id
+    for ext in ("m4a", "mp3"):
+        if all((stem_dir / f"{stem}.{ext}").exists() for stem in STEM_NAMES):
+            return ext
+    return None
+
+
 def build_session_assets(video_id: str) -> dict[str, str]:
+    audio_ext = "m4a" if (PUBLIC_AUDIO_DIR / f"{video_id}.m4a").is_file() else "mp3"
     assets = {
         "result": f"results/{video_id}.json",
-        "audio": f"audio/{video_id}.mp3",
+        "audio": f"audio/{video_id}.{audio_ext}",
         "video": f"video/{video_id}.mp4",
     }
-    stem_dir = PUBLIC_STEMS_DIR / video_id
-    if all((stem_dir / f"{stem}.mp3").exists() for stem in STEM_NAMES):
+    stem_ext = resolve_public_stem_ext(video_id)
+    if stem_ext:
         assets["stems"] = {
-            stem: f"stems/{video_id}/{stem}.mp3"
+            stem: f"stems/{video_id}/{stem}.{stem_ext}"
             for stem in STEM_NAMES
         }
     return assets

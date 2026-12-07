@@ -24,5 +24,10 @@ test("Windows can explicitly select the NVIDIA WSL runtime", () => {
 
 test("non-Windows platforms never retain NVIDIA mode", () => {
   assert.equal(sanitizeAnalysisMode("nvidia", "darwin"), "cpu");
-  assert.equal(analysisEnvironment("nvidia", "darwin").mode, "cpu");
+  assert.deepEqual(analysisEnvironment("nvidia", "darwin"), {
+    mode: "cpu",
+    analyzerExecutor: "native",
+    analyzerDevice: "auto",
+    stemDevice: "auto",
+  });
 });

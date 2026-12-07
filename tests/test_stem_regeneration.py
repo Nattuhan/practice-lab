@@ -58,7 +58,7 @@ def test_failed_generation_preserves_previous_mix(generation, monkeypatch, failu
 def test_success_replaces_all_four_stems(generation):
     services.create_stems("song")
     for stem in services.STEM_NAMES:
-        assert (generation / f"{stem}.mp3").read_bytes() == f"new-{stem}".encode()
+        assert (generation / f"{stem}.m4a").read_bytes() == f"new-{stem}".encode()
     assert sorted(path.name for path in generation.parent.iterdir()) == ["song"]
 
 
@@ -77,4 +77,4 @@ def test_failed_directory_swap_rolls_back(generation, monkeypatch):
 def test_cancel_after_generation_does_not_delete_playable_stems(generation):
     services.create_stems("song")
     services.cleanup_canceled_stems("song")
-    assert all((generation / f"{stem}.mp3").is_file() for stem in services.STEM_NAMES)
+    assert all((generation / f"{stem}.m4a").is_file() for stem in services.STEM_NAMES)
