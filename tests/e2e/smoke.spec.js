@@ -1225,3 +1225,56 @@ test("実効BPM・拍LED・カウントイン・スピードトレーナー・�
   await expect(page.locator("#speed-trainer-bar")).toBeVisible();
   await expect(page.locator("#speed-trainer-lap")).toHaveText("目標達成");
 });
+
+test("フォルダーの開閉でサーバーのフォルダー一覧を上書きせず、フォーカス復帰で外部追加を反映する", async ({ page }) => {
+  let manifestItems = [
+    { id: "song-a", title: "Existing Song", bpm: 120, date: "2026-12-10", assets: { result: "results/song-a.json", audio: "audio/song-a.mp3" } },
+  ];
+  let serverFolders = [
+    { id: "folder:existing", name: "Existing Artist", collapsed: false, sessionIds: ["song-a"] },
+  ];
+  let folderPutCount = 0;
+
+  await page.route("**/healthz", route => route.fulfill({ json: { ok: true } }));
+  await page.route("**/jobs", route => route.fulfill({ json: [] }));
+  await page.route("**/jobs/history", route => route.fulfill({ json: [] }));
+  await page.route("**/features", route => route.fulfill({ json: {} }));
+  await page.route("**/system/status", route => route.fulfill({ json: {} }));
+  await page.route("**/results/manifest.json*", route => route.fulfill({ json: manifestItems }));
+  await page.route("**/results/song-*.json*", route => route.fulfill({
+    json: { id: "song-a", title: "Existing Song", bpm: 120, beats: [0, 0.5, 1, 1.5], downbeats: [0], segments: [{ label: "intro", start: 0, end: 2 }] },
+  }));
+  await page.route("**/audio/**", route => route.fulfill({ status: 200, contentType: "audio/mpeg", body: Buffer.alloc(0) }));
+  await page.route("**/library/folders", route => {
+    if (route.request().method() === "PUT") {
+      folderPutCount += 1;
+      serverFolders = route.request().postDataJSON();
+      return route.fulfill({ json: serverFolders });
+    }
+    return route.fulfill({ json: serverFolders });
+  });
+
+  await page.goto("/");
+  await expect(page.locator(".sf-name", { hasText: "Existing Artist" })).toBeVisible();
+
+  // Toggling collapse must stay local and never PUT stale folders back to the server.
+  await page.locator(".sf-head", { hasText: "Existing Artist" }).click();
+  await page.waitForTimeout(150);
+  expect(folderPutCount).toBe(0);
+
+  // External addition on disk should appear automatically when window regains focus.
+  manifestItems = [
+    ...manifestItems,
+    { id: "song-b", title: "External Song", bpm: 140, date: "2026-12-10", assets: { result: "results/song-b.json", audio: "audio/song-b.mp3" } },
+  ];
+  serverFolders = [
+    ...serverFolders,
+    { id: "folder:external", name: "[Alexandros]", collapsed: false, sessionIds: ["song-b"] },
+  ];
+
+  await page.waitForTimeout(1600);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.locator(".sf-name", { hasText: "[Alexandros]" })).toBeVisible();
+  await expect(page.getByText("External Song")).toBeVisible();
+  expect(folderPutCount).toBe(0);
+});

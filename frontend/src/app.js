@@ -537,13 +537,18 @@ const getFolders = () => {
   return applyStoredFolderCollapsed(Array.isArray(value) ? value : []);
 };
 
+let pendingFolderSave = Promise.resolve();
+
 const saveFoldersRemote = folders => {
-  if (!hasServer) return;
-  fetch("/library/folders", {
+  if (!hasServer) return Promise.resolve();
+  const payload = JSON.stringify(folders);
+  const run = () => fetch("/library/folders", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(folders),
+    body: payload,
   }).catch(() => {});
+  pendingFolderSave = pendingFolderSave.then(run, run);
+  return pendingFolderSave;
 };
 
 const saveFolders = (folders, { remote = true } = {}) => {
@@ -567,6 +572,7 @@ const cleanFolders = (folders, items) => {
 };
 
 const loadSharedFolders = async () => {
+  await pendingFolderSave;
   const localFolders = (() => {
     const value = cfg()[foldersKey];
     return Array.isArray(value) ? value : [];
@@ -4566,7 +4572,7 @@ const renderSidebar = (items, { error = "" } = {}) => {
     const next = folders.map(item => item.id === folderId ? { ...item, collapsed: !item.collapsed } : item);
     const toggled = next.find(item => item.id === folderId);
     if (toggled) saveFolderCollapsed(folderId, toggled.collapsed);
-    saveFolders(next);
+    saveFolders(next, { remote: false });
     renderSidebar(items);
   };
   const deleteFolder = async folder => {
@@ -4795,6 +4801,7 @@ SELECTORS.scoreTimeMode.onchange = () => {
 
 const loadHistory = async () => {
   try {
+    if (hasServer) await loadSharedFolders();
     const response = await fetch("results/manifest.json", { cache: "no-store" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const items = await response.json();
@@ -5674,6 +5681,18 @@ if (window.practiceLabDesktop?.getSettings) setScoreFeatureVisible(false);
 await loadOptionalFeatures();
 await loadSharedFolders();
 const initialHistory = await loadHistory();
+let lastExternalLibrarySyncAt = Date.now();
+const syncLibraryFromDisk = () => {
+  if (!hasServer || document.hidden) return;
+  const now = Date.now();
+  if (now - lastExternalLibrarySyncAt < 1500) return;
+  lastExternalLibrarySyncAt = now;
+  void loadHistory();
+};
+window.addEventListener("focus", syncLibraryFromDisk);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) syncLibraryFromDisk();
+});
 // Render the user's library before slower desktop/GPU diagnostics. A cold WSL
 // start can otherwise leave the sidebar empty long enough to look like data
 // loss even though the manifest is already available.

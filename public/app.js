@@ -4075,14 +4075,18 @@ var getFolders = () => {
   const value = cfg()[foldersKey];
   return applyStoredFolderCollapsed(Array.isArray(value) ? value : []);
 };
+var pendingFolderSave = Promise.resolve();
 var saveFoldersRemote = (folders) => {
-  if (!hasServer) return;
-  fetch("/library/folders", {
+  if (!hasServer) return Promise.resolve();
+  const payload = JSON.stringify(folders);
+  const run = () => fetch("/library/folders", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(folders)
+    body: payload
   }).catch(() => {
   });
+  pendingFolderSave = pendingFolderSave.then(run, run);
+  return pendingFolderSave;
 };
 var saveFolders = (folders, { remote = true } = {}) => {
   sharedFolders = folders;
@@ -4103,6 +4107,7 @@ var cleanFolders = (folders, items) => {
   });
 };
 var loadSharedFolders = async () => {
+  await pendingFolderSave;
   const localFolders = (() => {
     const value = cfg()[foldersKey];
     return Array.isArray(value) ? value : [];
@@ -7772,7 +7777,7 @@ var renderSidebar = (items, { error = "" } = {}) => {
     const next = folders.map((item) => item.id === folderId ? { ...item, collapsed: !item.collapsed } : item);
     const toggled = next.find((item) => item.id === folderId);
     if (toggled) saveFolderCollapsed(folderId, toggled.collapsed);
-    saveFolders(next);
+    saveFolders(next, { remote: false });
     renderSidebar(items);
   };
   const deleteFolder = async (folder) => {
@@ -7996,6 +8001,7 @@ SELECTORS.scoreRegionBox.onpointercancel = (event) => {
 };
 var loadHistory = async () => {
   try {
+    if (hasServer) await loadSharedFolders();
     const response = await fetch("results/manifest.json", { cache: "no-store" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const items = await response.json();
@@ -8831,6 +8837,18 @@ if (window.practiceLabDesktop?.getSettings) setScoreFeatureVisible(false);
 await loadOptionalFeatures();
 await loadSharedFolders();
 var initialHistory = await loadHistory();
+var lastExternalLibrarySyncAt = Date.now();
+var syncLibraryFromDisk = () => {
+  if (!hasServer || document.hidden) return;
+  const now = Date.now();
+  if (now - lastExternalLibrarySyncAt < 1500) return;
+  lastExternalLibrarySyncAt = now;
+  void loadHistory();
+};
+window.addEventListener("focus", syncLibraryFromDisk);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) syncLibraryFromDisk();
+});
 void refreshDesktopSystemStatus();
 await restoreInterruptedJobs();
 await restoreLastStructureSession(initialHistory);
