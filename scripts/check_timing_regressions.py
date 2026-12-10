@@ -173,7 +173,10 @@ def main() -> int:
         cases = json.loads(args.manifest.read_bytes())["cases"]
         if not isinstance(cases, list) or not cases:
             raise ValueError("manifest must contain a non-empty cases array")
-        command = [str(args.python.resolve(strict=True)), str(args.script.resolve(strict=True))]
+        python_path = args.python.expanduser().absolute()
+        if not python_path.exists():
+            raise FileNotFoundError(python_path)
+        command = [str(python_path), str(args.script.resolve(strict=True))]
         # A packaged analyzer must be compared with its own backend
         # normalization, which may differ from the current checkout.
         timing_module = Path(command[1]).parent.parent / "practice_lab/timing.py"
