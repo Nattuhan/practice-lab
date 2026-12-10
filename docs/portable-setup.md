@@ -29,14 +29,10 @@ Macでは、端末にないPython、ffmpeg、Node.jsだけをHomebrewで追加�
 
 - `data/` 以下の元音声、動画、解析結果、ジョブ状態、キャッシュ
 - `public/audio/`、`public/video/`、`public/results/`、`public/score/`、`public/stems/` の生成物
-- `.env.local` のR2認証情報など
+- `.env.local` のローカル設定など
 - `.venv*` と `node_modules/`
 
 これらは `.gitignore` の対象です。新しい利用者は曲と解析結果を自分のPCで作成します。
-
-## 任意のクラウド閲覧
-
-Cloudflare R2は、同じ利用者が解析済みセッションを別端末から閲覧するための任意機能です。解析そのものや個人間のデータ共有には必須ではありません。利用する場合だけ `.env.local` にPCごとの認証情報を設定します。
 
 ## 更新時
 

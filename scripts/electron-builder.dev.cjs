@@ -10,6 +10,7 @@ module.exports = {
   },
   mac: {
     ...packageJson.build.mac,
+    icon: "desktop/assets/practicelab-icon-dev.icns",
     target: [{ target: "dir", arch: ["arm64"] }],
     artifactName: "PracticeLab-Dev-${version}-${arch}.${ext}",
   },

@@ -2,7 +2,7 @@
 
 Mac配布版をDeveloper ID署名・Apple公証済みにする場合は、[MornNotary](https://github.com/matsufriends/MornNotary)へアプリを提出します。通常のローカルビルドは提出前のアドホック署名のままです。MornNotaryの証明書はコピーせず、同リポジトリのGitHub Actions内だけで利用します。成果物の署名名義は同サービスの運用者です。
 
-アプリの公証、このMacへのインストール、GitHub Releaseの一般公開は別の操作です。一般公開とR2同期は、ユーザーが依頼した場合だけ行います。
+アプリの公証、このMacへのインストール、GitHub Releaseの一般公開は別の操作です。一般公開は、ユーザーが依頼した場合だけ行います。
 
 ## 提出前の確認
 

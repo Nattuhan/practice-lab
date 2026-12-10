@@ -181,6 +181,9 @@
           <div class="tempo-controls" aria-label="テンポ操作">
             <div class="bpm-item">
               <div class="bpm-info"><div class="bpm-reading"><span class="stat-lbl">BPM</span><span class="stat-val orange" id="meta-bpm">-</span><span class="bpm-origin" id="meta-bpm-origin" hidden></span><span class="bpm-meter" id="meta-meter" hidden></span></div><span class="bpm-tempo-range" id="meta-tempo-range" hidden></span></div>
+              <div class="beat-stat" id="beat-indicator" aria-label="現在の拍">
+                <div class="beat-leds" id="beat-leds" aria-hidden="true"></div>
+              </div>
             </div>
             <div class="vol-item speed-item">
               <span class="vol-lbl" title="再生速度"><i data-lucide="gauge"></i><span>速度</span></span>
@@ -224,9 +227,6 @@
           <div class="stat bar-stat">
             <span class="stat-val bar-counter"><span id="meta-bar-cur">-</span><span class="bar-sep">/</span><span id="meta-bars">-</span></span>
             <span class="stat-lbl">小節</span>
-          </div>
-          <div class="stat beat-stat" id="beat-indicator" aria-label="現在の拍">
-            <div class="beat-leds" id="beat-leds" aria-hidden="true"></div>
           </div>
           <div class="loop-stat">
             <span class="loop-info" id="loop-info"></span>

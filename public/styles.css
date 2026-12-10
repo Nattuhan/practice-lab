@@ -4988,7 +4988,11 @@ body.column-resizing, body.column-resizing * { cursor: col-resize !important; us
 .beat-stat {
   display: inline-flex;
   align-items: center;
-  padding-inline: 12px;
+  padding-left: 10px;
+  border-left: 1px solid #353535;
+}
+.beat-stat:has(.beat-leds:empty) {
+  display: none;
 }
 .beat-leds {
   display: inline-flex;

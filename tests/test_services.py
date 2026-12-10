@@ -383,20 +383,20 @@ class EnvFileTests(unittest.TestCase):
             env_file.write_text(
                 "\n".join(
                     [
-                        "R2_ENABLED=1",
-                        "R2_BUCKET=from-file",
-                        "R2_ACCESS_KEY_ID='quoted-key'",
+                        "ANALYZER_EXECUTOR=native",
+                        "ANALYZER_DEVICE=from-file",
+                        "PRACTICE_LAB_CUSTOM_FLAG='quoted-value'",
                     ]
                 ),
                 encoding="utf-8",
             )
             with patch("practice_lab.config.ROOT_DIR", Path(temp_dir)):
-                with patch.dict(os.environ, {"R2_BUCKET": "from-env"}, clear=True):
+                with patch.dict(os.environ, {"ANALYZER_DEVICE": "from-env"}, clear=True):
                     load_env_files()
 
-                    self.assertEqual(os.environ["R2_ENABLED"], "1")
-                    self.assertEqual(os.environ["R2_BUCKET"], "from-env")
-                    self.assertEqual(os.environ["R2_ACCESS_KEY_ID"], "quoted-key")
+                    self.assertEqual(os.environ["ANALYZER_EXECUTOR"], "native")
+                    self.assertEqual(os.environ["ANALYZER_DEVICE"], "from-env")
+                    self.assertEqual(os.environ["PRACTICE_LAB_CUSTOM_FLAG"], "quoted-value")
 
 
 class AnalyzerRuntimeConfigTests(unittest.TestCase):

@@ -10,7 +10,7 @@ PracticeLabでは、手元でビルドしたアプリの検証と、普段使い
 
 1. `node scripts/macos-verification.cjs --check`で通常版の署名・整合性・起動時チェック設定を確認する。終了コード2は既に自動更新条件を満たしていない状態であり、正常と報告しない。必要な初回移行は検証と別の作業として扱う。
 2. バージョンはローカル検証だけなら維持する。必要な資源を更新し、リリース準備のテストを実行してローカルアプリをビルドする。
-3. `node scripts/macos-verification.cjs --launch desktop/dist/installer/mac-arm64/PracticeLab.app`で隔離起動する。スクリプトは専用プロファイルで起動し、検証側の更新チェックとクラウド連携を無効にする。通常版の設定ファイルや秘密情報を検証プロファイルへコピーしない。
+3. `node scripts/macos-verification.cjs --launch desktop/dist/installer/mac-arm64/PracticeLab.app`で隔離起動する。スクリプトは専用プロファイルで起動し、検証側の更新チェックを無効にする。通常版の設定ファイルや秘密情報を検証プロファイルへコピーしない。
 4. 検証後にアプリを終了し、スクリプトの通常版・設定の不変確認を通す。失敗時に通常版を自動復元したり、ユーザーの設定変更を上書きしたりしない。必要な差分を確認する。
 5. 自動テストでも同じ分離を守る。Bluetooth実機検証は`PRACTICE_LAB_AUDIT_APP=/absolute/path/PracticeLab.app/Contents/MacOS/PracticeLab node scripts/diagnose_presentation.mjs`を使える。これは無音の合成メディアと実機の出力時計による確認であり、聴感やマイク測定と混同しない。
 6. 普段使い版への適用は、正式署名・公証済みReleaseからのアプリ内更新を標準とする。実際の更新を検証する場合は新版検出、ダウンロード、再起動適用、適用後の署名・版番号まで確認する。
@@ -25,7 +25,7 @@ PracticeLabでは、手元でビルドしたアプリの検証と、普段使い
 
 1. `package.json`と`package-lock.json`のバージョンを維持し、ローカル更新だけを理由に`RELEASE_NOTES.md`へ新しいバージョンの見出しを追加しない。ビルドの識別にはコミットIDや成果物のSHA-256を使う。
 2. フロント生成物と必要な同梱資源を更新し、リリース準備の手順3〜5のテスト・確認を実行する。
-3. `npm run desktop:dist:mac -- --publish=never`でローカルDMGを作成する。タグ作成・push・GitHub Release公開・R2同期を追加しない。
+3. `npm run desktop:dist:mac -- --publish=never`でローカルDMGを作成する。タグ作成・push・GitHub Release公開を追加しない。
 4. 次の「明示的な置換の手順」に従う。バージョンは既存値との一致を確認し、同じバージョンでも修正が入ったことを同梱ファイルやハッシュで確認する。
 
 ### 明示的な置換の手順
